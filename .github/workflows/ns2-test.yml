@@ -1,0 +1,48 @@
+name: NS2 Windows test build
+
+on:
+  push:
+    branches: ["ns2/advance-lab"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    env:
+      PYTHONUTF8: "1"
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Build standalone NS2 test package and run packaged smoke tests
+        shell: cmd
+        env:
+          AUTO_BDSP_RNG_OCR_SMOKE_MODE: import
+          AUTO_BDSP_RNG_OCR_SMOKE_TIMEOUT: "300"
+          AUTO_BDSP_RNG_ZIP_COMPRESSLEVEL: "1"
+        run: build_ns2.cmd
+      - name: Run NS2 tests
+        shell: pwsh
+        run: |
+          $tests = @(Get-ChildItem -Path tests -Filter 'test_ns2_*.py' -File | ForEach-Object FullName)
+          if (!$tests.Count) { throw 'No NS2 tests found' }
+          & .\.venv\Scripts\python.exe -m pytest -q @tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ns2-windows-x64
+          path: release/auto-bdsp-rng-ns2-*-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

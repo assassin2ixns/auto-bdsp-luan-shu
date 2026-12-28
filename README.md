@@ -1,3 +1,5 @@
+> **NS2 测试分支，基于 v3.4.5**　[实测步骤、过帧模板、日志字段及 Windows 构建](docs/NS2.md)。原版请使用 main。
+
 <p align="center">
   <img src="docs/assets/app-icon.png" alt="珍钻复刻自动乱数" width="128">
 </p>

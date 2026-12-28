@@ -10,6 +10,7 @@ import traceback
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 from types import ModuleType
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 from auto_bdsp_rng.resources import resource_path
 from auto_bdsp_rng.rng_core.cancellation import SearchCancellation, SearchCancelled
 from auto_bdsp_rng.image_io import read_image, write_image
+from auto_bdsp_rng.blink_detection.early_seed import CHECK, CheckedObservation, Diagnostic, EarlyAttempt
 from auto_bdsp_rng.blink_detection.models import (
     AdvanceEvent,
     BlinkCaptureConfig,
@@ -608,15 +610,20 @@ def capture_player_blinks(
     progress_callback: Callable[[int, int], None] | None = None,
     show_window: bool = True,
     discard_first_blink_within_seconds: float | None = None,
+    early_mode: str = "off",
+    early_tracking: ProjectXsTrackingConfig | None = None,
+    early_diagnostic: Diagnostic | None = None,
 ) -> BlinkObservation:
     """Capture player blink observations through Project_Xs tracking logic."""
 
     eye_image = _read_grayscale_image(config.eye_image_path)
     _validate_eye_template_config(eye_image, config)
+    early = EarlyAttempt.create(config, early_tracking, early_mode, early_diagnostic)
 
     try:
         if (
             config.uses_shared_video_source
+            or early is not None
             or should_stop is not None
             or frame_callback is not None
             or progress_callback is not None
@@ -632,6 +639,7 @@ def capture_player_blinks(
                 progress_callback=progress_callback,
                 show_window=show_window,
                 discard_first_blink_within_seconds=discard_first_blink_within_seconds,
+                **({"early": early} if early is not None else {}),
             )
         else:
             rngtool = _load_module("rngtool")
@@ -654,6 +662,8 @@ def capture_player_blinks(
     if should_stop is not None and should_stop():
         raise ProjectXsIntegrationError("Blink capture stopped")
 
+    if early is not None and early.checked is not None:
+        return replace(early.checked, blinks=tuple(blinks), intervals=tuple(intervals), offset_time=offset_time)
     return BlinkObservation.from_sequences(blinks, intervals, offset_time)
 
 
@@ -666,6 +676,7 @@ def _tracking_blink_controlled(
     progress_callback: Callable[[int, int], None] | None,
     show_window: bool,
     discard_first_blink_within_seconds: float | None = None,
+    early: EarlyAttempt | None = None,
 ) -> tuple[list[int], list[int], float]:
     cv2 = _load_cv2()
     if should_stop is not None and should_stop():
@@ -767,6 +778,16 @@ def _tracking_blink_controlled(
             if state != state_idle and time_counter - prev_time > 0.7:
                 state = state_idle
                 skipped_current_blink = False
+                # Use the same onset clock as the original 40-blink path.
+                # Never accept a single blink while it could still become a double.
+                if early is not None and len(blinks) == CHECK:
+                    if should_stop is not None and should_stop():
+                        break
+                    if early.verify(blinks, intervals, prev_time, capture_started_at):
+                        offset_time = prev_time
+                        if progress_callback is not None:
+                            progress_callback(CHECK, CHECK)
+                        break
     finally:
         release = getattr(video, "release", None)
         if callable(release):
@@ -1126,6 +1147,20 @@ def recover_seed_from_observation(
 ) -> ProjectXsSeedResult:
     """Recover and normalize Project_Xs Xorshift state from blink observations."""
 
+    if not isinstance(observation, CheckedObservation):
+        return _recover_reference_seed(observation, npc)
+    if observation.mode == "fast":
+        return ProjectXsSeedResult(state=observation.fast_state(npc), observation=observation)
+    try:
+        result = _recover_reference_seed(observation, npc)
+    except Exception:
+        observation.compare(None)
+        raise
+    observation.compare(result.state)
+    return result
+
+
+def _recover_reference_seed(observation: BlinkObservation, npc: int) -> ProjectXsSeedResult:
     rngtool = _load_module("rngtool")
     try:
         rng = rngtool.recov(list(observation.blinks), list(observation.intervals), npc=npc)

@@ -9376,6 +9376,11 @@ class MainWindow(QMainWindow):
         self.nature_combo.setCurrentIndex(max(0, self.nature_combo.findData(nature_index)))
 
     def _build_auto_rng_services(self, config: AutoRngConfig) -> AutoRngServices:
+        from auto_bdsp_rng.automation.auto_rng.dex_planner import DexPlanner, is_dex_script
+        from auto_bdsp_rng.automation.auto_rng.ns2_trace import Ns2Trace, seed_hex
+        from auto_bdsp_rng.rng_core.generators import BDSPXorshift
+        from auto_bdsp_rng.rng_core.ns2_reidentify import reidentify_unique, seed_distance
+
         frame_generation = self._video_source_generation
         search_cancellation = SearchCancellation()
         history_archive = self.history_tab._archive
@@ -9407,6 +9412,34 @@ class MainWindow(QMainWindow):
         target_entries = self.auto_rng_tab.targets()
         record, state_filter, shiny_mode = target_entries[0]
         search_targets = [StaticSearchTarget(sf, mode) for _record, sf, mode in target_entries]
+        quiet = (tracking_config.npc == 0 and not tracking_config.reidentify_1_pk_npc
+                 and not config.starter_automation and config.exit_script_path is None)
+        park = quiet and all(
+            str(getattr(getattr(r, "category", None), "value", "")).startswith("ramanasPark")
+            for r, _, _ in target_entries
+        )
+        path = config.advance_script_path
+        if path and is_dex_script(path):
+            if not park or config.escape_continue:
+                raise ValueError("NS2 翻图鉴模板只支持玫瑰公园。请用无 NPC 测种，关闭过场脚本和逃跑续搜。")
+            # Validate the marker and the original shell before any controller input.
+            DexPlanner().plan(path, path.read_text(encoding="utf-8"), 100_000)
+        manager = getattr(self, "_run_log_manager", None)
+        trace = Ns2Trace(
+            getattr(self, "_active_auto_rng_run_id", None) or uuid.uuid4().hex,
+            (lambda line: manager.write("NS2", line, level="DEBUG")) if manager else None,
+        )
+        trace.emit("run.start", build="3.4.5-ns2.1", game=self._profile_version.value,
+                   species=config.target_species, seed_config=Path(seed_config_path).name,
+                   npc=tracking_config.npc, roi=tracking_config.capture.roi,
+                   threshold=tracking_config.capture.threshold, park=park, limit=config.max_advances,
+                   early=config.early_mode if quiet else "off", verified_long=config.verified_long and park,
+                   delay_strategy=config.delay_strategy, flash=config.fixed_flash_frames,
+                   max_wait=config.max_wait_frames, reseed_threshold=config.reseed_threshold_frames,
+                   sync=config.sync_mode, nature=config.sync_nature, auto_reverse=config.auto_reverse,
+                   shiny_threshold=config.shiny_threshold_seconds, filters=[(str(sf), str(mode)) for _, sf, mode in target_entries],
+                   scripts=[p.name if p else None for p in (config.seed_script_path, path, config.hit_script_path,
+                                                          config.reverse_script_path)])
         try:
             initial_seed = self._current_seed_pair()
         except ValueError:
@@ -9513,7 +9546,14 @@ class MainWindow(QMainWindow):
                 f"{label} 搜索范围 {search_text}，后端 {backend}，计算耗时 {elapsed_seconds:.3f}s"
             )
 
-        def capture_seed_service() -> AutoRngSeedResult:
+        def capture_seed_service(*, full: bool = False) -> AutoRngSeedResult:
+            search_cancellation.check()
+            started = time.perf_counter()
+            options = {}
+            if not full and quiet and config.early_mode in ("fast", "shadow"):
+                options.update(early_mode=config.early_mode, early_tracking=tracking_config,
+                               early_diagnostic=trace.on_early)
+            trace.emit("seed.start", full=full, early=options.get("early_mode", "off"))
             self._call_on_ui_thread(lambda: self.video_overlay.begin_capture(automatic=True))
             self._capture_cancel.clear()
 
@@ -9538,6 +9578,7 @@ class MainWindow(QMainWindow):
                     progress_callback=store_progress,
                     show_window=False,
                     discard_first_blink_within_seconds=AUTO_CAPTURE_WARMUP_DISCARD_SECONDS,
+                    **options,
                 )
             except ProjectXsIntegrationError as exc:
                 if not self._capture_cancel.is_set():
@@ -9570,8 +9611,19 @@ class MainWindow(QMainWindow):
                 seed_text=" ".join(result.state.format_seed64_pair()),
                 measured_at=time.monotonic(),
             )
+            trace.emit("seed.result", duration_s=round(time.perf_counter()-started, 3),
+                       seed=seed_hex(seed_result), method=getattr(observation, "mode", "full"),
+                       blinks=getattr(observation, "blinks", ()), intervals=getattr(observation, "intervals", ()))
             self.autoSeedCaptured.emit(seed_result)
             return seed_result
+
+        def measure_distance(old: AutoRngSeedResult, fresh: AutoRngSeedResult, planned: int) -> int | None:
+            if not quiet or not getattr(manager, "enabled", False) or old.after_exit_reseed:
+                return None
+            lo = old.current_advances
+            hi = min(1 << 32, lo + min(60_000_000, max(300_000, planned*3 + 120_000)))
+            return seed_distance(state32_from_result(old), state32_from_result(fresh),
+                                 search_min=lo, search_max=hi, cancellation=search_cancellation)
 
         def current_seed_service() -> AutoRngSeedResult:
             return self._call_on_ui_thread(self._current_auto_rng_seed_result)  # type: ignore[return-value]
@@ -9590,8 +9642,15 @@ class MainWindow(QMainWindow):
 
             hint = seed_result.expected_advances_hint
             search_min, search_max = reidentify_search_args(source_config, hint)
+            checked = seed_result.checked_blinks
+            capture_config = reidentify_capture_for(source_config)
+            if checked:
+                if not park or seed_result.after_exit_reseed or checked not in (7, 12):
+                    raise ValueError("NS2 唯一位置校正仅适用于玫瑰公园无 NPC 场景")
+                capture_config = replace(capture_config, blink_count=checked)
+            capture_started = time.perf_counter()
             observation = capture_player_blinks(
-                reidentify_capture_for(source_config),
+                capture_config,
                 should_stop=self._capture_cancel.is_set,
                 frame_callback=store_frame,
                 progress_callback=store_progress,
@@ -9626,9 +9685,35 @@ class MainWindow(QMainWindow):
                     if candidate not in search_attempts:
                         search_attempts.append(candidate)
 
+            trace.emit("position.observation", start_adv=seed_result.current_advances, hint=hint,
+                       checked=checked, blinks=getattr(observation, "blinks", ()),
+                       intervals=getattr(observation, "intervals", ()),
+                       capture_s=round(reidentify_started_at-capture_started, 3))
             result = None
+            if checked:
+                # Search a bounded interval around the plan, including a failed
+                # dex opening. Never accept a first match from a narrower retry.
+                search_min = seed_result.current_advances
+                planned = max(0, (hint or search_min)-search_min)
+                width = 100_000 if checked == 7 else min(60_000_000, max(300_000, 3*planned+120_000))
+                search_max = min(1 << 32, search_min + width)
+                state = state32_from_result(seed_result)
+                absolute = reidentify_unique(
+                    state, observation.blinks, observation.intervals,
+                    search_min=search_min, search_max=search_max, min_blinks=checked,
+                    cancellation=search_cancellation,
+                )
+                trace.emit("position.unique", lo=search_min, hi=search_max, absolute=absolute,
+                           duration_s=round(time.perf_counter()-reidentify_started_at, 5))
+                if absolute is None:
+                    raise ValueError("眨眼序列未能唯一定位，改用完整测种")
+                rng = BDSPXorshift(state)
+                rng.jump(absolute)
+                result = ProjectXsReidentifyResult(SeedState32(*rng.words), observation, absolute, backend="unique")
+                search_attempts.clear()
             last_error: Exception | None = None
             for attempt_index, (attempt_min, attempt_max) in enumerate(search_attempts):
+                search_min, search_max = attempt_min, attempt_max
                 search_cancellation.check()
                 try:
                     result = reidentify_from_observation_for(
@@ -9708,6 +9793,9 @@ class MainWindow(QMainWindow):
                 advance_delay=source_config.advance_delay,
                 advance_delay_2=source_config.advance_delay_2,
             )
+            trace.emit("position.result", adv=current_advances, compensated=elapsed_advances,
+                       lo=search_min, hi=search_max, backend=getattr(result, "backend", "unknown"),
+                       duration_s=round(time.perf_counter()-capture_started, 3))
             accept_reidentified(reidentified)
             return reidentified
 
@@ -9804,12 +9892,29 @@ class MainWindow(QMainWindow):
         def reidentify_exit_service(seed_result: AutoRngSeedResult) -> AutoRngSeedResult:
             return with_reidentify_preview(reidentify_exit_work, seed_result)
 
+        # Criteria are a snapshot for this task. Corrections change the
+        # reachable lower bound, not the candidate tables for this same seed.
+        tables: dict[tuple[int, int | None], tuple[State8, ...]] = {}
+        table_seed = None
+
+        def search_table(criteria, targets, nature=None):
+            nonlocal table_seed
+            search_cancellation.check()
+            if table_seed != criteria.seed:
+                tables.clear()
+                table_seed = criteria.seed
+            key = (int(criteria.lead), nature)
+            if key in tables:
+                trace.emit("search.cache", lead=key[0], count=len(tables[key]))
+                return list(tables[key])
+            rows = generate_static_candidates_multi(criteria, targets, cancellation=search_cancellation)
+            search_cancellation.check()
+            if park and config.has_body_filters and len(rows) <= 20_000:
+                tables[key] = tuple(rows)
+            return list(rows)
+
         def search_candidates_service(seed_result: AutoRngSeedResult) -> list[State8]:
-            candidates = generate_static_candidates_multi(
-                replace(search_criteria, seed=seed_pair_from_result(seed_result)),
-                search_targets,
-                cancellation=search_cancellation,
-            )
+            candidates = search_table(replace(search_criteria, seed=seed_pair_from_result(seed_result)), search_targets)
             locked = candidates[0].advances if candidates else None
             if locked is None:
                 self.auto_rng_tab.captureLog.emit("找到 0 个原始候选")
@@ -9831,8 +9936,7 @@ class MainWindow(QMainWindow):
                 StaticSearchTarget(replace(target.state_filter, natures=crit.state_filter.natures), target.shiny_mode)
                 for target in search_targets
             ]
-            candidates = generate_static_candidates_multi(crit, sync_targets, cancellation=search_cancellation)
-            return list(candidates)
+            return search_table(crit, sync_targets, nature_locked)
 
         def run_script_text_service(
             script_text: str,
@@ -10508,6 +10612,10 @@ class MainWindow(QMainWindow):
 
         return AutoRngServices(
             current_seed=current_seed_service,
+            trace=trace,
+            allow_checked=park,
+            measure_distance=measure_distance,
+            capture_full_seed=lambda: capture_seed_service(full=True),
             capture_seed=capture_seed_service,
             reidentify=reidentify_service,
             reidentify_exit=reidentify_exit_service,

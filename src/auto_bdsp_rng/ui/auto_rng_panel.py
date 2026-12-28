@@ -322,6 +322,29 @@ class AutoRngStrategyDialog(QDialog):
             if label is not None:
                 label.setToolTip(tooltip)
         layout.addLayout(self.form)
+        lab = QGroupBox("NS2 实验 · 普通定点，NPC 为 0")
+        extra = QFormLayout(lab)
+        self.early_mode = QComboBox()
+        self.early_mode.addItem("原版 40 眨", "off")
+        self.early_mode.addItem("对照 30 + 3，仍采 40 眨", "shadow")
+        self.early_mode.addItem("提前 30 + 3，失败继续至 40", "fast")
+        self.early_mode.setToolTip("先选择对照模式。在运行日志中比对同一时刻的 Seed，确认稳定后再试提前测种。")
+        self.verified_long = QCheckBox("超上限先用 12 眨唯一校正")
+        self.verified_long.setToolTip(
+            "玫瑰公园普通脚本超出校正上限时，至多对 2000 万帧尝试唯一校正。\n"
+            "NS2 图鉴脚本始终校验唯一位置，勾选后分段上限从 80 万提高到 200 万帧。\n"
+            "短段可只采 7 眨。无法唯一定位时原地完整重测。过场、御三家及噪声模式不启用。"
+        )
+        extra.addRow("开局测种", self.early_mode)
+        extra.addRow("长距离", self.verified_long)
+        info = QLabel(
+            "玫瑰公园可选择 NS2 自适应、双摇杆或双页过帧脚本。\n"
+            "长距离可勾选“超上限先用 12 眨唯一校正”。\n"
+            "首次试跑请开启运行日志并使用单次模式。"
+        )
+        info.setWordWrap(True)
+        extra.addRow(info)
+        layout.addWidget(lab)
 
         self.button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.RestoreDefaults
@@ -358,6 +381,13 @@ class AutoRngStrategyDialog(QDialog):
         index = self.reidentify_failure_policy.findData(policy)
         self.reidentify_failure_policy.setCurrentIndex(index if index >= 0 else 0)
 
+    def lab_values(self) -> tuple[str, bool]:
+        return self.early_mode.currentData(), self.verified_long.isChecked()
+
+    def set_lab_values(self, mode: str, checked: bool) -> None:
+        self.early_mode.setCurrentIndex(max(0, self.early_mode.findData(mode)))
+        self.verified_long.setChecked(checked)
+
     def values(self) -> tuple[int, int, str, int]:
         return (
             self.reseed_threshold_frames.value(),
@@ -380,6 +410,7 @@ class AutoRngStrategyDialog(QDialog):
 
     @Slot()
     def restore_defaults(self) -> None:
+        self.set_lab_values("off", False)
         self.set_values(
             DEFAULT_RESEED_THRESHOLD_FRAMES,
             DEFAULT_REIDENTIFY_MAX_ATTEMPTS,
@@ -1315,11 +1346,13 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
 
     def open_strategy_dialog(self) -> None:
         original_values = self.strategy_dialog.values()
+        original_lab = self.strategy_dialog.lab_values()
         result = self.strategy_dialog.exec()
         if result == QDialog.DialogCode.Accepted:
             self._save_strategy_settings()
             return
         self.strategy_dialog.set_values(*original_values)
+        self.strategy_dialog.set_lab_values(*original_lab)
 
     def _build_script_group(self) -> QGroupBox:
         group = QGroupBox()
@@ -3658,6 +3691,8 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
             delay_sample_rounds=tuple(self.delay_samples()),
             max_wait_frames=self.max_wait_frames.value(),
             reseed_threshold_frames=self.reseed_threshold_frames.value(),
+            early_mode=self.strategy_dialog.early_mode.currentData(),
+            verified_long=self.strategy_dialog.verified_long.isChecked(),
             reidentify_max_attempts=self.reidentify_max_attempts.value(),
             reidentify_failure_policy=str(self.reidentify_failure_policy.currentData()),
             reidentify_seed_max_attempts=self.reidentify_seed_max_attempts.value(),
@@ -3903,6 +3938,9 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
 
     def _save_strategy_settings(self) -> None:
         s = self._settings
+        mode, checked = self.strategy_dialog.lab_values()
+        s.setValue("ns2_early_mode", mode)
+        s.setValue("ns2_verified_long", checked)
         s.setValue("reseed_threshold_frames", self.reseed_threshold_frames.value())
         s.setValue("reidentify_max_attempts", self.reidentify_max_attempts.value())
         s.setValue("reidentify_failure_policy", self.reidentify_failure_policy.currentData())
@@ -4021,6 +4059,10 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
         self._restore_delay_settings(allow_legacy_migration=target_restore_ok)
         if s.contains("max_wait_frames"):
             self.max_wait_frames.setValue(int(s.value("max_wait_frames", 300)))
+        self.strategy_dialog.set_lab_values(
+            str(s.value("ns2_early_mode", "off")),
+            str(s.value("ns2_verified_long", False)).lower() in ("true", "1"),
+        )
         if s.contains("reseed_threshold_frames"):
             self.reseed_threshold_frames.setValue(
                 int(s.value("reseed_threshold_frames", DEFAULT_RESEED_THRESHOLD_FRAMES))

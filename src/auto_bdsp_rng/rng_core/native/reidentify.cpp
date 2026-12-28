@@ -2,6 +2,7 @@
 #include "Xorshift.hpp"
 #include <algorithm>
 #include <cstddef>
+#include <deque>
 #include <limits>
 
 namespace {
@@ -62,6 +63,72 @@ std::vector<u8> noisy_blink_bools(const std::vector<u32>& raw_intervals) {
 }
 
 } // namespace
+
+std::optional<u32> reidentify_unique_native(
+    u64 seed0, u64 seed1, const std::vector<u8>& kinds, const std::vector<u32>& gaps,
+    u32 search_min, u64 search_max, const SearchCancellation* cancellation)
+{
+    check_cancelled(cancellation);
+    if ((seed0 | seed1) == 0 || search_min >= search_max || search_max > (u64{1} << 32)
+        || kinds.size() < (search_max - search_min <= 100'000 ? 7u : 12u)
+        || gaps.size() + 1 != kinds.size()) {
+        return std::nullopt;
+    }
+    u64 span = 0;
+    for (u32 gap : gaps) {
+        span += gap;
+        if (!gap || span >= search_max) return std::nullopt;
+    }
+    // The earliest permissible last blink can have a prefix outside the window.
+    const u32 start = search_min > span ? search_min - static_cast<u32>(span) : 0;
+    Xorshift rng(seed0, seed1);
+    rng.jump(start);
+    struct Event { u32 pos; u8 kind; };
+    std::deque<Event> events;
+    std::optional<u32> found;
+    for (u64 pos = start; pos < search_max; ++pos) {
+        if ((pos & 1023) == 0) check_cancelled(cancellation);
+        const u32 value = rng.next();
+        if (!is_player_blink(value)) continue;
+        if (events.size() == kinds.size()) events.pop_front();
+        events.push_back({static_cast<u32>(pos), static_cast<u8>(value & 1)});
+        if (pos < search_min || events.size() != kinds.size() || pos - events.front().pos != span) {
+            continue;
+        }
+        bool matched = true;
+        for (std::size_t i = 0; i < kinds.size(); ++i) {
+            if (events[i].kind != kinds[i] || (i && events[i].pos - events[i - 1].pos != gaps[i - 1])) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            if (found) return std::nullopt;  // Do not silently pick the earliest hit.
+            found = static_cast<u32>(pos);
+        }
+    }
+    return found;
+}
+
+std::optional<u32> seed_distance_native(
+    u64 seed0, u64 seed1, u64 fresh0, u64 fresh1,
+    u32 search_min, u64 search_max, const SearchCancellation* cancellation)
+{
+    check_cancelled(cancellation);
+    if ((seed0 | seed1) == 0 || (fresh0 | fresh1) == 0
+        || search_min >= search_max || search_max > (u64{1} << 32)) {
+        return std::nullopt;
+    }
+    Xorshift rng(seed0, seed1);
+    rng.jump(search_min);
+    const Xorshift target(fresh0, fresh1);
+    for (u64 pos = search_min; pos < search_max; ++pos) {
+        if ((pos & 1023) == 0) check_cancelled(cancellation);
+        if (std::equal(target.data(), target.data() + 4, rng.data())) return static_cast<u32>(pos);
+        rng.next();
+    }
+    return std::nullopt;
+}
 
 std::optional<ReidentifyResult> reidentify_by_intervals_native(
     u64 seed0,

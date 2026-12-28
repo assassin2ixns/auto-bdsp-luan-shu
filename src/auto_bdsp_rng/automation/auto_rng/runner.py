@@ -3,8 +3,12 @@ from __future__ import annotations
 import re
 import time
 import heapq
+
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+
+from .dex_planner import DexPlanner, is_dex_script
+from .ns2_trace import Ns2Trace, Segment, seed_hex, script_id
 
 from auto_bdsp_rng.automation.auto_rng.models import (
     AutoRngConfig,
@@ -514,6 +518,10 @@ class AutoRngServices:
     monotonic: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     cancel_run: Callable[[], None] | None = None
+    trace: Ns2Trace | None = None
+    allow_checked: bool = False
+    capture_full_seed: Callable[[], AutoRngSeedResult] | None = None
+    measure_distance: Callable[[AutoRngSeedResult, AutoRngSeedResult, int], int | None] | None = None
 
 
 class AutoRngRunner:
@@ -534,6 +542,11 @@ class AutoRngRunner:
     ) -> None:
         self.config = config
         self.services = services or AutoRngServices()
+        self._trace = self.services.trace or Ns2Trace()
+        self._waiting_since: float | None = None
+        self._dex = DexPlanner()
+        self._segment: Segment | None = None
+        self._checked = 0
         self.progress_callback = progress_callback
         self.log_callback = log_callback
         self.history_callback = history_callback
@@ -585,6 +598,17 @@ class AutoRngRunner:
         )
 
     def run(self, *, max_steps: int = 10000) -> AutoRngProgress:
+        try:
+            progress = self._run(max_steps=max_steps)
+        except Exception as exc:
+            self._trace.emit("run.error", phase=self.progress.phase.value, error=type(exc).__name__)
+            raise
+        if self.should_stop() or progress.phase in (AutoRngPhase.COMPLETED, AutoRngPhase.FAILED):
+            self._trace.emit("run.end", phase=progress.phase.value, stopped=self.should_stop(),
+                             result=progress.result_kind)
+        return progress
+
+    def _run(self, *, max_steps: int) -> AutoRngProgress:
         if self.progress.phase == AutoRngPhase.IDLE:
             if self.config.start_phase == AutoRngPhase.CAPTURE_SEED:
                 self._freeze_round_delay()
@@ -669,6 +693,17 @@ class AutoRngRunner:
             self.progress_callback(progress)
 
     def _history(self, event: str, *args: object) -> None:
+        if event == "cycle_start":
+            self._waiting_since = None
+            if self._segment and self._segment.plan:
+                self._dex.discard(self._segment.plan)
+            self._segment = None
+            self._checked = 0
+            self._trace.round = self._completed_loops
+            self._trace.segment = 0
+            self._trace.emit("round.start", delay=self._active_delay, sync=self._is_sync_active)
+        elif event in ("cycle_no_candidate", "target_missed"):
+            self._trace.emit(event, values=args)
         if self.history_callback is not None:
             self.history_callback(event, args)
 
@@ -678,6 +713,7 @@ class AutoRngRunner:
         except Exception as exc:
             if self._stop_requested:
                 return
+            self._trace.emit("seed.failed", reason=type(exc).__name__)
             self._seed_capture_failures += 1
             if self._seed_capture_failures >= 5:
                 raise RuntimeError(f"连续 5 次 seed 捕获失败，自动流程停止: {exc}") from exc
@@ -699,6 +735,7 @@ class AutoRngRunner:
         self._adopt_captured_seed(seed, message="seed 捕获完成")
 
     def _adopt_captured_seed(self, seed: AutoRngSeedResult, *, message: str) -> None:
+        self._finish_segment(seed, method="reseed")
         self._seed_capture_failures = 0
         self._seed_result = seed
         self._locked_target = None
@@ -731,6 +768,7 @@ class AutoRngRunner:
         )
 
     def _search_target(self) -> None:
+        started = time.perf_counter()
         seed = self._require_seed()
         sync_enabled = self.config.sync_mode >= 1
         nature_idx: int | None = None
@@ -808,6 +846,10 @@ class AutoRngRunner:
         sourced_results = [(state, primary_source) for state in results_primary]
         sourced_results.extend((state, secondary_source) for state in results_secondary)
         for state, source in sorted(sourced_results, key=lambda item: getattr(item[0], "advances", 0)):
+            if (source != primary_source and is_dex_script(self.config.advance_script_path)
+                    and int(getattr(state, "advances", 0)) - seed.current_advances
+                    - round_delay - (fixed_flash or 0) < 180):
+                continue
             if not candidate_is_reachable(state):
                 continue
             key = f"{source}:{getattr(state, 'pid', 0):08X}:{getattr(state, 'ec', 0):08X}"
@@ -818,6 +860,10 @@ class AutoRngRunner:
 
         reachable = merged
         reachable_flags = sync_flags
+        self._trace.emit("search.result", duration_s=round(time.perf_counter()-started, 4),
+                         limit=self.config.max_advances, start_adv=seed.current_advances,
+                         primary=len(results_primary), secondary=len(results_secondary),
+                         primary_source=primary_source, reachable=len(reachable))
         decision = decide_search_target(reachable if reachable else [])
         if decision.kind == AutoRngDecisionKind.RUN_SEED_SCRIPT:
             self._record_no_candidate_seed(seed)
@@ -871,6 +917,11 @@ class AutoRngRunner:
                 sync_nature=nature_idx if selected_source == "sync" else None,
                 used_delay=round_delay,
             )
+            state = self._locked_target.state
+            self._trace.emit("target.lock", adv=locked_adv, trigger=locked_adv-round_delay-(fixed_flash or 0),
+                             sync=selected_source, swap=self._need_sync_switch, delay=round_delay,
+                             **{k: getattr(state, k, None) for k in
+                                ("pid", "ec", "shiny", "nature", "height", "weight", "ivs")})
         if was_missed:
             self._history("candidates_refiltered", reachable, locked_idx, reachable_flags)
         else:
@@ -940,7 +991,10 @@ class AutoRngRunner:
         )
         if self.should_stop():
             return
+        started = time.perf_counter()
         self.services.run_script_text(text, path.name)
+        self._trace.emit("seed.script", script=path.name, script_id=script_id(text),
+                         duration_s=round(time.perf_counter()-started, 3))
         if self.should_stop():
             return
         self._set_progress(AutoRngPhase.CAPTURE_SEED, f"测种脚本完成——{path.name}",
@@ -956,7 +1010,8 @@ class AutoRngRunner:
             current_advances=seed.current_advances,
             fixed_delay=self._target_delay(target),
             fixed_flash_frames=self._fixed_flash_frames(),
-            max_wait_frames=self.config.max_wait_frames,
+            max_wait_frames=(0 if self._need_sync_switch and is_dex_script(self.config.advance_script_path)
+                             else self.config.max_wait_frames),
         )
         if (
             (seed.after_exit_reseed or self._exit_reseed_done)
@@ -1006,6 +1061,44 @@ class AutoRngRunner:
             message=f"{decision.message}；已提前预留 {reserve} 帧，本次过帧 {adjusted} 帧",
         )
 
+    def _finish_segment(self, seed: AutoRngSeedResult, *, method: str) -> None:
+        segment, self._segment = self._segment, None
+        self._checked = 0
+        if segment is None:
+            return
+        plan = segment.plan
+        absolute = seed.current_advances
+        if method == "reseed":
+            absolute = None
+            measure = self.services.measure_distance
+            if measure is not None and not self.should_stop():
+                try:
+                    absolute = measure(segment.start, seed, segment.predicted)
+                except Exception as exc:
+                    self._trace.emit("distance.failed", error=type(exc).__name__)
+        values = segment.metrics(seed, absolute)
+        feedback = ""
+        if plan is not None:
+            if values["measured"] and method.startswith("checked"):
+                correction = max(0, (values["span_s"] or 0) - values["script_s"])
+                feedback = self._dex.observe(plan, values["delta"], values["script_s"],
+                                             correction_seconds=correction)
+            else:
+                self._dex.discard(plan)
+                feedback = "未通过唯一校正，本段不参与自适应学习"
+        self._trace.emit("segment.result", method=method, mode=plan.mode if plan else "stock",
+                         feedback=feedback, **values)
+        if not feedback and self.services.trace and segment.start.npc == 0:
+            if values["net_fps_est"] is not None:
+                feedback = (f"过帧实测差值 {values['delta']:,}，脚本 {values['script_s']:.2f} 秒，"
+                            f"估计净速 {values['net_fps_est']:,.1f} 帧/秒")
+            elif absolute is None:
+                feedback = "本段未能核实推进距离，速度留空"
+        if feedback:
+            self._emit(replace(self.progress, log_message=LogMessage(
+                feedback, summary=feedback, event_type="segment.measured",
+            )))
+
     def _run_advance_script(self) -> None:
         path = self.config.advance_script_path
         if path is None:
@@ -1016,17 +1109,51 @@ class AutoRngRunner:
         # 同步切换：目标在另一同步状态下找到，需要翻转队首
         if self._need_sync_switch and self.config.sync_mode >= 1:
             text = re.sub(r"\$精灵切换开关\s*=\s*\d+", "$精灵切换开关 = 1", text)
-        text = prepare_advance_script_text(text, self._requested_advances)
+        seed = self._require_seed()
+        requested = self._requested_advances
+        plan = self._dex.plan(path, text, requested, switch=self._need_sync_switch,
+                              cap=2_000_000 if self.config.verified_long else 800_000)
+        if plan is not None:
+            if (not self.services.allow_checked or seed.npc or seed.after_exit_reseed
+                    or seed.advance_mode != "linear" or self._exit_reseed_done or self.config.escape_continue):
+                raise ValueError("NS2 图鉴模板仅适用于玫瑰公园无 NPC 的标准测种")
+            if plan.wait_only:
+                self._requested_advances = 0
+                target = self._require_target()
+                self._trace.emit("tail.wait", remaining=requested, reserve=plan.reserve)
+                self._set_progress_from_decision(decide_target_advance(
+                    target, current_advances=self._require_seed().current_advances,
+                    fixed_delay=self._target_delay(target), fixed_flash_frames=self._fixed_flash_frames(),
+                    max_wait_frames=requested,
+                ))
+                return
+            self._requested_advances, text = plan.expected, plan.text
+        else:
+            text = prepare_advance_script_text(text, requested)
+        if self.should_stop():
+            return
+        trigger = self.progress.trigger_advances
+        self._trace.segment += 1
+        self._trace.emit("segment.plan", mode=plan.mode if plan else "stock", script=path.name,
+                         script_id=script_id(text), seed=seed_hex(seed), start_adv=seed.current_advances,
+                         requested=requested, predicted=self._requested_advances, trigger=trigger,
+                         count=plan.count if plan else None, probe=bool(plan and plan.probe),
+                         stick_ms=plan.stick_ms if plan else None, reserve=plan.reserve if plan else None,
+                         swap=self._need_sync_switch)
         self._set_progress(
             AutoRngPhase.RUN_ADVANCE_SCRIPT,
             f"启动过帧脚本——{path.name}，本次过帧 {self._requested_advances} 帧",
-            summary=f"开始执行过帧脚本，本次推进 {self._requested_advances} 次",
+            summary=plan.summary if plan else f"开始执行过帧脚本，本次推进 {self._requested_advances} 次",
             event_type="script.started",
             last_script_path=path,
         )
+        if self.should_stop():
+            return
+        started = time.monotonic()
         try:
             self.services.run_script_text(text, path.name)
         except Exception as exc:
+            self._trace.emit("segment.error", error=type(exc).__name__, script_s=time.monotonic()-started)
             self._set_progress(
                 AutoRngPhase.RUN_ADVANCE_SCRIPT,
                 LogMessage(f"过帧脚本启动失败——{path.name}: {exc}", details=exception_details(exc)),
@@ -1034,6 +1161,11 @@ class AutoRngRunner:
                 diagnostic=True, level="ERROR", last_script_path=path,
             )
             raise
+        ended = time.monotonic()
+        self._segment = Segment(seed, requested, self._requested_advances, trigger, plan, started, ended)
+        self._trace.emit("segment.end", script_s=round(ended-started, 3), stopped=self.should_stop())
+        if self.should_stop():
+            return
         # 执行后翻转内部同步状态
         if self._need_sync_switch:
             self._is_sync_active = not self._is_sync_active
@@ -1042,7 +1174,14 @@ class AutoRngRunner:
             self._requested_advances,
             reseed_threshold_frames=self.config.reseed_threshold_frames,
         )
-        seed = self._require_seed()
+        self._checked = 0
+        if (self.services.allow_checked and not seed.after_exit_reseed and not self._exit_reseed_done
+                and seed.npc == 0 and seed.advance_mode == "linear"
+                and (plan or self.config.verified_long and self._requested_advances <= 20_000_000
+                     and decision.kind == AutoRngDecisionKind.CAPTURE_SEED)):
+            self._checked = 7 if self._requested_advances <= 40_000 else 12
+            decision = replace(decision, kind=AutoRngDecisionKind.REIDENTIFY, phase=AutoRngPhase.REIDENTIFY,
+                               message=f"NS2 过帧完成，采集 {self._checked} 次眨眼验证唯一位置")
         if (
             decision.kind == AutoRngDecisionKind.CAPTURE_SEED
             and (seed.after_exit_reseed or self._exit_reseed_done)
@@ -1067,6 +1206,9 @@ class AutoRngRunner:
         # 传递预期位置提示，用于约束 reidentify 搜索范围
         hint = seed.current_advances + self._requested_advances if self._requested_advances else None
         seed_with_hint = seed if hint is None else replace(seed, expected_advances_hint=hint)
+        if self._checked:
+            max_attempts = 1
+            seed_with_hint = replace(seed_with_hint, checked_blinks=self._checked)
         try:
             self._seed_result = self._with_measurement_time(
                 self._call_reidentify_with_retry(
@@ -1078,6 +1220,11 @@ class AutoRngRunner:
             )
         except Exception as exc:
             if self.should_stop():
+                return
+            if self._checked:
+                self._trace.emit("position.fallback", reason="no_unique_match" if isinstance(exc, ValueError)
+                                 else "capture_failed", error=type(exc).__name__)
+                self._recover_seed_after_reidentify_failure(exc, max_attempts)
                 return
             if (
                 not is_exit_reidentify
@@ -1096,6 +1243,7 @@ class AutoRngRunner:
         if self.should_stop():
             return
         self._reset_advance_counter(self._seed_result)
+        self._finish_segment(self._seed_result, method=f"checked{self._checked}" if self._checked else "regular")
         new_advances = self._seed_result.current_advances
         actual_advance = new_advances - prev_advances
         self._set_progress(
@@ -1193,7 +1341,8 @@ class AutoRngRunner:
             if self.should_stop():
                 return
             try:
-                recovered_seed = self._with_measurement_time(self.services.capture_seed())
+                capture = self.services.capture_full_seed or self.services.capture_seed
+                recovered_seed = self._with_measurement_time(capture())
             except Exception as exc:
                 last_error = exc
                 if self.should_stop():
@@ -1290,6 +1439,7 @@ class AutoRngRunner:
         if trigger is None:
             target = self._require_target()
             trigger = target.raw_target_advances - self._target_delay(target) - (fixed_flash or 0)
+        self._waiting_since = time.perf_counter()
         wait_seconds = remaining * 1.018 / max(1, seed.npc + 1)
         self._set_progress(
             AutoRngPhase.FINAL_WAIT,
@@ -1516,9 +1666,16 @@ class AutoRngRunner:
             final_flash_frames=decision.flash_frames,
             trigger_advances=decision.trigger_advances,
         )
+        waited = time.perf_counter() - self._waiting_since if self._waiting_since is not None else None
+        self._waiting_since = None
         shiny_result = self._run_hit_script_text(text, path.name)
         # ── 诊断：脚本执行后已过时间和帧数 ──
         t_after_service = self.services.monotonic()
+        self._trace.emit("hit.result", target=target.raw_target_advances, delay=self._target_delay(target),
+                         trigger=decision.trigger_advances, start_adv=decision.current_advances,
+                         flash=decision.flash_frames, wait_s=round(waited, 3) if waited is not None else None,
+                         ref_age_s=round(elapsed_from_ref_to_service, 4),
+                         duration_s=round(t_after_service-t_before_service, 4), script_id=script_id(text))
         total_elapsed = max(0.0, t_after_service - ref_time)
         total_diag_frames = int(total_elapsed / 1.018) * (seed.npc + 1)
         if shiny_result is not None:
@@ -1571,6 +1728,8 @@ class AutoRngRunner:
         return None
 
     def _handle_shiny_check_result(self, result: ShinyCheckResult, path: object) -> None:
+        self._trace.emit("shiny.result", interval_s=result.interval_seconds, shiny=result.is_shiny,
+                         threshold=self.config.shiny_threshold_seconds, error=type(result.error).__name__ if result.error else None)
         requires_manual_confirmation = (
             self.config.target_species in ROAMER_SPECIES
             or self.config.target_species in STARTER_SPECIES
@@ -1779,9 +1938,11 @@ class AutoRngRunner:
             self._cycle_started = False
             self._set_progress(AutoRngPhase.LOOP_CHECK, "未配置反查脚本，跳过反查")
             return
+        started = time.perf_counter()
         try:
             result = service(seed, target)
         except Exception as exc:
+            self._trace.emit("reverse.error", reason=type(exc).__name__, duration_s=round(time.perf_counter()-started, 3))
             if self.should_stop():
                 return
             self._locked_target = None
@@ -1811,6 +1972,10 @@ class AutoRngRunner:
             # Preserve compatibility with adapters that return only delays.
             observed_delays = result
         normalized_delays = normalize_delay_candidates(observed_delays or ())
+        self._trace.emit("reverse.result", delays=normalized_delays, delay=used_delay,
+                         duration_s=round(time.perf_counter()-started, 3), attempts=getattr(result, "attempts", 0),
+                         stats_recognized=getattr(result, "stats_recognized", None), unique_shiny=unique_shiny,
+                         strategy=self.config.delay_strategy, multi=self.config.delay_multi_candidate_policy)
         lookup_context = (
             "匹配 delay：" + "、".join(str(value) for value in normalized_delays[:8])
             + (f" 等 {len(normalized_delays)} 个" if len(normalized_delays) > 8 else "") + "。"

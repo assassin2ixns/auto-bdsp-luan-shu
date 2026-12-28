@@ -15,6 +15,7 @@ from pathlib import Path
 
 
 APP_NAME = "auto-bdsp-rng"
+NS2_NAME = f"{APP_NAME}-ns2"
 EXE_NAME = "珍钻复刻自动乱数"
 UPDATER_EXE_NAME = "auto-bdsp-rng-updater.exe"
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,15 +39,48 @@ SCRIPT_GENERATED_DIR_NAME = ".generated"
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.ns2:
+        return build_ns2(clean=args.clean)
     if args.clean:
         clean_outputs()
         return 0
+    return build()
 
+
+def build_ns2(*, clean: bool) -> int:
+    """Isolate the test build without changing the official spec or package."""
+    global BUILD_DIR, DIST_DIR, ZIP_PATH
+    original = BUILD_DIR, DIST_DIR, ZIP_PATH
+    try:
+        BUILD_DIR = ROOT / "build" / "ns2"
+        DIST_DIR = ROOT / "dist" / "ns2" / APP_NAME
+        ZIP_PATH = RELEASE_DIR / f"{NS2_NAME}-{VERSION}-windows-x64.zip"
+        if clean:
+            for path in (BUILD_DIR, DIST_DIR.parent):
+                if path.exists():
+                    shutil.rmtree(path)
+            ZIP_PATH.unlink(missing_ok=True)
+            return 0
+        return build(ns2=True)
+    finally:
+        BUILD_DIR, DIST_DIR, ZIP_PATH = original
+
+
+def build(*, ns2: bool = False) -> int:
     require_windows()
     host_python = Path(sys.executable)
     check_python_version(host_python)
     stage("Initialize submodules")
-    run(["git", "submodule", "update", "--init", "--recursive"])
+    if ns2 and not (ROOT / ".git").exists():
+        # A full source bundle may already contain the pinned submodule trees.
+        for asset in (
+            PROJECT_XS_ROOT / "src" / "rngtool.py",
+            ROOT / "third_party/PokeFinder/Core/Resources/Personal/Gen8/personal_bdsp.bin",
+        ):
+            if not asset.is_file():
+                raise SystemExit(f"Incomplete source archive. Clone with --recurse-submodules. Missing: {asset}")
+    else:
+        run(["git", "submodule", "update", "--init", "--recursive"])
     python = ensure_venv(host_python)
     remove_stale_native_extensions()
     stage("Install dependencies")
@@ -55,12 +89,14 @@ def main(argv: list[str] | None = None) -> int:
     run([str(python), "-m", "auto_bdsp_rng", "--version"])
     stage("Generate icon")
     build_icon(python)
-    stage("Check private sponsor assets")
-    report_private_sponsor_assets()
+    if not ns2:
+        stage("Check private sponsor assets")
+        report_private_sponsor_assets()
     stage("Run PyInstaller")
     build_pyinstaller(python)
-    stage("Verify packaged sponsor assets")
-    verify_packaged_sponsor_assets()
+    if not ns2:
+        stage("Verify packaged sponsor assets")
+        verify_packaged_sponsor_assets()
     stage("Build updater")
     build_updater(python)
     stage("Verify packaged OCR")
@@ -69,6 +105,10 @@ def main(argv: list[str] | None = None) -> int:
     verify_packaged_easycon_ocr()
     stage("Copy release files")
     copy_release_files()
+    if ns2:
+        prepare_ns2_package()
+        stage("Build and check the standalone NS2 log report")
+        build_ns2_report(python)
     stage("Verify script layout")
     verify_script_layout()
     stage("Verify Project_Xs assets")
@@ -76,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     stage("Verify Unicode installation paths and OCR inference")
     verify_packaged_unicode_paths()
     stage("Create release zip")
-    create_release_zip()
+    create_release_zip(folder_name=NS2_NAME if ns2 else APP_NAME)
     print()
     print(f"Build complete: {DIST_DIR}")
     print(f"Release zip: {ZIP_PATH}")
@@ -87,6 +127,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build the Windows x64 onedir release package.")
     parser.add_argument("command", nargs="?", choices=["clean"], help="Use 'clean' to delete build outputs.")
     parser.add_argument("--clean", action="store_true", help="Delete build, dist, release, and PyInstaller cache outputs.")
+    parser.add_argument("--ns2", action="store_true", help="Build or clean the separate NS2 test package.")
     args = parser.parse_args(argv)
     args.clean = args.clean or args.command == "clean"
     return args
@@ -188,16 +229,23 @@ def build_icon(python: Path) -> None:
     run([str(python), "-c", code])
 
 
+def run_pyinstaller(python: Path, spec: Path) -> None:
+    command = [str(python), "-m", "PyInstaller", "--noconfirm", "--clean"]
+    if DIST_DIR.parent != ROOT / "dist":
+        command.extend(["--distpath", str(DIST_DIR.parent), "--workpath", str(BUILD_DIR)])
+    run([*command, str(spec)], cwd=ROOT)
+
+
 def build_pyinstaller(python: Path) -> None:
-    run([str(python), "-m", "PyInstaller", "--noconfirm", "--clean", str(SPEC_PATH)], cwd=ROOT)
+    run_pyinstaller(python, SPEC_PATH)
     exe = DIST_DIR / f"{EXE_NAME}.exe"
     if not exe.exists():
         raise SystemExit(f"PyInstaller did not create {exe}")
 
 
 def build_updater(python: Path) -> None:
-    run([str(python), "-m", "PyInstaller", "--noconfirm", "--clean", str(UPDATER_SPEC_PATH)], cwd=ROOT)
-    source = ROOT / "dist" / UPDATER_EXE_NAME
+    run_pyinstaller(python, UPDATER_SPEC_PATH)
+    source = DIST_DIR.parent / UPDATER_EXE_NAME
     if not source.exists():
         raise SystemExit(f"PyInstaller did not create {source}")
     DIST_DIR.mkdir(parents=True, exist_ok=True)
@@ -371,7 +419,55 @@ def write_user_readme(path: Path) -> None:
     )
 
 
-def create_release_zip() -> None:
+def prepare_ns2_package() -> None:
+    # The vendor spec already treats missing sponsor files as optional.
+    # Never redistribute a local builder's private files in the test artifact.
+    sponsor = DIST_DIR / "_internal" / "private_assets" / "sponsor"
+    if sponsor.is_dir():
+        shutil.rmtree(sponsor)
+    for name in ("bdsp过帧_NS2双页.txt", "bdsp过帧_NS2自适应.txt", "bdsp过帧_NS2双摇杆.txt"):
+        script = DIST_DIR / "script" / name
+        if not script.is_file() or not script.stat().st_size:
+            raise SystemExit(f"Missing NS2 script: {script}")
+    # Keep the launcher ASCII-only for localised Windows command prompts.
+    (DIST_DIR / "NS2-report.cmd").write_text(
+        '@echo off\nsetlocal\ncd /d "%~dp0" || exit /b 1\n'
+        'set "stem=NS2-%RANDOM%-%RANDOM%"\n'
+        'if exist "%stem%.csv" exit /b 1\nif exist "%stem%.txt" exit /b 1\n'
+        'ns2_report.exe ".\\logs" --csv "%stem%.csv" > "%stem%.txt" 2>&1\n'
+        'start "" notepad.exe "%stem%.txt"\n',
+        encoding="ascii", newline="\r\n",
+    )
+    guide = ROOT / "docs" / "NS2.md"
+    if guide.is_file():
+        shutil.copy2(guide, DIST_DIR / "NS2.md")
+    (DIST_DIR / "README.txt").write_text(
+        f"NS2 测试版，基于 auto-bdsp-rng {VERSION}。\n"
+        f"请完整解压到单独的文件夹，再双击 {EXE_NAME}.exe。\n"
+        "请保留同目录的 _internal、script 和 docs 等文件夹。运行时仍需采集卡和串口手柄。\n"
+        "内置更新指向上游项目。为保留测试功能，请勿安装上游更新。\n"
+        "可在帮助菜单取消勾选“启动时自动检查更新”。\n"
+        "开启运行日志后，双击 NS2-report.cmd 可生成汇总和 CSV，或在此处打开 PowerShell 执行以下命令。\n"
+        r".\ns2_report.exe .\logs --csv .\segments.csv" "\n",
+        encoding="utf-8",
+    )
+
+
+def build_ns2_report(python: Path) -> None:
+    source = ROOT / "scripts" / "ns2_report.py"
+    work = BUILD_DIR / "report"
+    work.mkdir(parents=True, exist_ok=True)
+    run([
+        str(python), "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--console",
+        "--noupx", "--distpath", str(DIST_DIR), "--workpath", str(work),
+        "--specpath", str(work), str(source),
+    ], cwd=ROOT)
+    run([str(DIST_DIR / "ns2_report.exe"), "--help"], cwd=DIST_DIR)
+    (DIST_DIR / "scripts").mkdir(exist_ok=True)
+    shutil.copy2(source, DIST_DIR / "scripts" / source.name)
+
+
+def create_release_zip(*, folder_name: str = APP_NAME) -> None:
     RELEASE_DIR.mkdir(parents=True, exist_ok=True)
     if ZIP_PATH.exists():
         ZIP_PATH.unlink()
@@ -381,7 +477,7 @@ def create_release_zip() -> None:
     with zipfile.ZipFile(ZIP_PATH, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel) as archive:
         for index, path in enumerate(files, start=1):
             if path.is_file():
-                archive.write(path, Path(APP_NAME) / path.relative_to(DIST_DIR))
+                archive.write(path, Path(folder_name) / path.relative_to(DIST_DIR))
             if index % 1000 == 0:
                 print(f"  zipped {index}/{len(files)} files", flush=True)
     if not ZIP_PATH.exists():

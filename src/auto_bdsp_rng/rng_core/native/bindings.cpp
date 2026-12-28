@@ -328,6 +328,16 @@ PYBIND11_MODULE(_native, m) {
           py::arg("filters"),
           py::arg("cancel_token") = nullptr,
           "Generate BDSP static encounter states matching any filter (C++ native).");
+    m.def("reidentify_unique", &reidentify_unique_native,
+          py::arg("seed0"), py::arg("seed1"), py::arg("kinds"), py::arg("gaps"),
+          py::arg("search_min"), py::arg("search_max"), py::arg("cancel_token") = nullptr,
+          py::call_guard<py::gil_scoped_release>(),
+          "Match a unique NPC-free trace using both blink types and consecutive gaps.");
+    m.def("seed_distance", &seed_distance_native,
+          py::arg("seed0"), py::arg("seed1"), py::arg("fresh0"), py::arg("fresh1"),
+          py::arg("search_min"), py::arg("search_max"), py::arg("cancel_token") = nullptr,
+          py::call_guard<py::gil_scoped_release>(),
+          "Find the advance for an exact four-word state in a bounded window.");
     m.def("reidentify_by_intervals", &reidentify_by_intervals_py,
           py::arg("seed0"), py::arg("seed1"), py::arg("intervals"),
           py::arg("npc"), py::arg("search_min"), py::arg("search_max"),

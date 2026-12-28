@@ -96,6 +96,8 @@ class AutoRngConfig:
     max_advances: int = 100_000
     shiny_threshold_seconds: float | None = None
     debug_output: bool = False
+    early_mode: str = "off"
+    verified_long: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,6 +116,7 @@ class AutoRngSeedResult:
     white_delay: float = 0.0
     advance_delay: int = 0
     advance_delay_2: int = 0
+    checked_blinks: int = 0  # one request only, never persisted in the corrected seed
 
 
 @dataclass(frozen=True)
