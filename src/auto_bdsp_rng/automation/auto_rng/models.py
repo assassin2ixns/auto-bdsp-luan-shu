@@ -117,6 +117,7 @@ class AutoRngSeedResult:
     advance_delay: int = 0
     advance_delay_2: int = 0
     checked_blinks: int = 0  # one request only, never persisted in the corrected seed
+    checked_coverage: int = 0  # conservative span, not the predicted gain
 
 
 @dataclass(frozen=True)

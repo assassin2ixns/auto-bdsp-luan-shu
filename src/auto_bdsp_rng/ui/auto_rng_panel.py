@@ -322,7 +322,7 @@ class AutoRngStrategyDialog(QDialog):
             if label is not None:
                 label.setToolTip(tooltip)
         layout.addLayout(self.form)
-        lab = QGroupBox("NS2 实验 · 普通定点，NPC 为 0")
+        lab = QGroupBox("NS2 实验 2 · 普通定点，NPC 为 0")
         extra = QFormLayout(lab)
         self.early_mode = QComboBox()
         self.early_mode.addItem("原版 40 眨", "off")
@@ -339,7 +339,7 @@ class AutoRngStrategyDialog(QDialog):
         extra.addRow("长距离", self.verified_long)
         info = QLabel(
             "玫瑰公园可选择 NS2 自适应、双摇杆或双页过帧脚本。\n"
-            "长距离可勾选“超上限先用 12 眨唯一校正”。\n"
+            "新版模板支持神奥短翻。剩余 5,000 帧内最多过帧三段。\n"
             "首次试跑请开启运行日志并使用单次模式。"
         )
         info.setWordWrap(True)

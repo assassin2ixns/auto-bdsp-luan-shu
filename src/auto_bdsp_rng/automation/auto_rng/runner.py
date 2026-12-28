@@ -7,7 +7,7 @@ import heapq
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
-from .dex_planner import DexPlanner, is_dex_script
+from .dex_planner import TAIL_DISTANCE, DexPlanner, blink_reserve, is_dex_script
 from .ns2_trace import Ns2Trace, Segment, seed_hex, script_id
 
 from auto_bdsp_rng.automation.auto_rng.models import (
@@ -279,6 +279,7 @@ def decide_target_advance(
     fixed_delay: int,
     max_wait_frames: int,
     fixed_flash_frames: int | None = 0,
+    exact_trigger: bool = False,
 ) -> AutoRngDecision:
     """Decide when to start a legacy script wait or a runner-controlled hit script."""
     flash_offset = fixed_flash_frames or 0
@@ -338,7 +339,9 @@ def decide_target_advance(
         )
     # 剩余帧数 ≤ 最大等待窗口，进入最终等待区
     if fixed_flash_frames > 0:
-        if remaining_to_trigger > fixed_flash_frames:
+        # NS2: trigger already excludes the script's internal wait. Even one
+        # positive advance belongs to the live counter, not the flash parameter.
+        if exact_trigger or remaining_to_trigger > fixed_flash_frames:
             # 脚本启动帧已含闪帧扣除，等待全部剩余帧数后直接运行撞闪脚本
             return AutoRngDecision(
                 kind=AutoRngDecisionKind.FINAL_WAIT,
@@ -544,6 +547,7 @@ class AutoRngRunner:
         self.services = services or AutoRngServices()
         self._trace = self.services.trace or Ns2Trace()
         self._waiting_since: float | None = None
+        self._wait_remaining: int | None = None
         self._dex = DexPlanner()
         self._segment: Segment | None = None
         self._checked = 0
@@ -595,6 +599,7 @@ class AutoRngRunner:
             fixed_delay=self._target_delay(target),
             fixed_flash_frames=self._fixed_flash_frames(),
             max_wait_frames=self.config.max_wait_frames,
+            exact_trigger=is_dex_script(self.config.advance_script_path),
         )
 
     def run(self, *, max_steps: int = 10000) -> AutoRngProgress:
@@ -695,6 +700,7 @@ class AutoRngRunner:
     def _history(self, event: str, *args: object) -> None:
         if event == "cycle_start":
             self._waiting_since = None
+            self._wait_remaining = None
             if self._segment and self._segment.plan:
                 self._dex.discard(self._segment.plan)
             self._segment = None
@@ -918,6 +924,7 @@ class AutoRngRunner:
                 used_delay=round_delay,
             )
             state = self._locked_target.state
+            self._dex.begin_target()
             self._trace.emit("target.lock", adv=locked_adv, trigger=locked_adv-round_delay-(fixed_flash or 0),
                              sync=selected_source, swap=self._need_sync_switch, delay=round_delay,
                              **{k: getattr(state, k, None) for k in
@@ -1010,6 +1017,7 @@ class AutoRngRunner:
             current_advances=seed.current_advances,
             fixed_delay=self._target_delay(target),
             fixed_flash_frames=self._fixed_flash_frames(),
+            exact_trigger=is_dex_script(self.config.advance_script_path),
             max_wait_frames=(0 if self._need_sync_switch and is_dex_script(self.config.advance_script_path)
                              else self.config.max_wait_frames),
         )
@@ -1079,15 +1087,18 @@ class AutoRngRunner:
         values = segment.metrics(seed, absolute)
         feedback = ""
         if plan is not None:
-            if values["measured"] and method.startswith("checked"):
+            if (values["measured"] and method.startswith("checked")
+                    and values.get("net_est") is not None and values["position_s"] >= 0):
                 correction = max(0, (values["span_s"] or 0) - values["script_s"])
                 feedback = self._dex.observe(plan, values["delta"], values["script_s"],
                                              correction_seconds=correction)
             else:
                 self._dex.discard(plan)
-                feedback = "未通过唯一校正，本段不参与自适应学习"
+                feedback = "位置或计时未能核实，本段不参与自适应学习"
         self._trace.emit("segment.result", method=method, mode=plan.mode if plan else "stock",
-                         feedback=feedback, **values)
+                         feedback=feedback, tail_step=plan.tail_step if plan else None,
+                         guard_exceeded=(values["delta"] > plan.guard + plan.reserve)
+                         if plan and values["measured"] else None, **values)
         if not feedback and self.services.trace and segment.start.npc == 0:
             if values["net_fps_est"] is not None:
                 feedback = (f"过帧实测差值 {values['delta']:,}，脚本 {values['script_s']:.2f} 秒，"
@@ -1111,7 +1122,10 @@ class AutoRngRunner:
             text = re.sub(r"\$精灵切换开关\s*=\s*\d+", "$精灵切换开关 = 1", text)
         seed = self._require_seed()
         requested = self._requested_advances
-        plan = self._dex.plan(path, text, requested, switch=self._need_sync_switch,
+        floor = 0
+        if is_dex_script(path) and 0 < requested <= TAIL_DISTANCE:
+            floor = blink_reserve(seed.seed, seed.current_advances + requested)
+        plan = self._dex.plan(path, text, requested, switch=self._need_sync_switch, blink_floor=floor,
                               cap=2_000_000 if self.config.verified_long else 800_000)
         if plan is not None:
             if (not self.services.allow_checked or seed.npc or seed.after_exit_reseed
@@ -1120,11 +1134,15 @@ class AutoRngRunner:
             if plan.wait_only:
                 self._requested_advances = 0
                 target = self._require_target()
-                self._trace.emit("tail.wait", remaining=requested, reserve=plan.reserve)
+                self._trace.emit("tail.wait", remaining=requested, reserve=plan.reserve,
+                                 blink_floor=floor, reason=plan.reason)
+                self._emit(replace(self.progress, log_message=LogMessage(
+                    plan.reason, summary=plan.reason, context=f"距启动 {requested:,} 帧，眨眼保护 {floor} 帧。",
+                )))
                 self._set_progress_from_decision(decide_target_advance(
                     target, current_advances=self._require_seed().current_advances,
                     fixed_delay=self._target_delay(target), fixed_flash_frames=self._fixed_flash_frames(),
-                    max_wait_frames=requested,
+                    max_wait_frames=requested, exact_trigger=True,
                 ))
                 return
             self._requested_advances, text = plan.expected, plan.text
@@ -1139,7 +1157,11 @@ class AutoRngRunner:
                          requested=requested, predicted=self._requested_advances, trigger=trigger,
                          count=plan.count if plan else None, probe=bool(plan and plan.probe),
                          stick_ms=plan.stick_ms if plan else None, reserve=plan.reserve if plan else None,
-                         swap=self._need_sync_switch)
+                         swap=self._need_sync_switch, **({
+                             "guard": plan.guard, "unit_est": round(plan.unit, 2), "upper": round(plan.upper, 2),
+                             "blink_floor": floor, "coverage": plan.coverage, "checks": plan.checks,
+                             "tail_step": plan.tail_step, "reason": plan.reason,
+                         } if plan else {}))
         self._set_progress(
             AutoRngPhase.RUN_ADVANCE_SCRIPT,
             f"启动过帧脚本——{path.name}，本次过帧 {self._requested_advances} 帧",
@@ -1149,11 +1171,14 @@ class AutoRngRunner:
         )
         if self.should_stop():
             return
-        started = time.monotonic()
+        # Leave the legacy timing service untouched. NS2 uses the same clock
+        # as the measured positions, also when replaying a hardware trace.
+        clock = self.services.monotonic if plan else time.monotonic
+        started = clock()
         try:
             self.services.run_script_text(text, path.name)
         except Exception as exc:
-            self._trace.emit("segment.error", error=type(exc).__name__, script_s=time.monotonic()-started)
+            self._trace.emit("segment.error", error=type(exc).__name__, script_s=clock()-started)
             self._set_progress(
                 AutoRngPhase.RUN_ADVANCE_SCRIPT,
                 LogMessage(f"过帧脚本启动失败——{path.name}: {exc}", details=exception_details(exc)),
@@ -1161,7 +1186,7 @@ class AutoRngRunner:
                 diagnostic=True, level="ERROR", last_script_path=path,
             )
             raise
-        ended = time.monotonic()
+        ended = clock()
         self._segment = Segment(seed, requested, self._requested_advances, trigger, plan, started, ended)
         self._trace.emit("segment.end", script_s=round(ended-started, 3), stopped=self.should_stop())
         if self.should_stop():
@@ -1179,7 +1204,7 @@ class AutoRngRunner:
                 and seed.npc == 0 and seed.advance_mode == "linear"
                 and (plan or self.config.verified_long and self._requested_advances <= 20_000_000
                      and decision.kind == AutoRngDecisionKind.CAPTURE_SEED)):
-            self._checked = 7 if self._requested_advances <= 40_000 else 12
+            self._checked = plan.checks if plan else (7 if self._requested_advances <= 40_000 else 12)
             decision = replace(decision, kind=AutoRngDecisionKind.REIDENTIFY, phase=AutoRngPhase.REIDENTIFY,
                                message=f"NS2 过帧完成，采集 {self._checked} 次眨眼验证唯一位置")
         if (
@@ -1208,9 +1233,10 @@ class AutoRngRunner:
         seed_with_hint = seed if hint is None else replace(seed, expected_advances_hint=hint)
         if self._checked:
             max_attempts = 1
-            seed_with_hint = replace(seed_with_hint, checked_blinks=self._checked)
+            coverage = self._segment.plan.coverage if self._segment and self._segment.plan else 0
+            seed_with_hint = replace(seed_with_hint, checked_blinks=self._checked, checked_coverage=coverage)
         try:
-            self._seed_result = self._with_measurement_time(
+            corrected = self._with_measurement_time(
                 self._call_reidentify_with_retry(
                     self.services.reidentify,
                     seed_with_hint,
@@ -1218,6 +1244,9 @@ class AutoRngRunner:
                     max_attempts=max_attempts,
                 )
             )
+            if self._checked and (corrected.seed != seed.seed or corrected.current_advances <= prev_advances):
+                raise ValueError("校正结果与起点不一致或没有前进，改用完整测种")
+            self._seed_result = corrected
         except Exception as exc:
             if self.should_stop():
                 return
@@ -1439,7 +1468,8 @@ class AutoRngRunner:
         if trigger is None:
             target = self._require_target()
             trigger = target.raw_target_advances - self._target_delay(target) - (fixed_flash or 0)
-        self._waiting_since = time.perf_counter()
+        self._waiting_since = self.services.monotonic() if is_dex_script(self.config.advance_script_path) else time.perf_counter()
+        self._wait_remaining = remaining
         wait_seconds = remaining * 1.018 / max(1, seed.npc + 1)
         self._set_progress(
             AutoRngPhase.FINAL_WAIT,
@@ -1625,8 +1655,6 @@ class AutoRngRunner:
         now = self.services.monotonic()
         # ── 诊断：距 measured_at 已过时间（换算帧） ──
         ref_time = self._seed_measured_at(seed)
-        elapsed_since_ref = max(0.0, now - ref_time)
-        diag_frames_since_ref = int(elapsed_since_ref / 1.018) * (seed.npc + 1)
         decision = finalize_flash_frames(
             target,
             fixed_delay=self._target_delay(target),
@@ -1653,8 +1681,8 @@ class AutoRngRunner:
             else f"撞闪_闪帧 {decision.flash_frames}"
         )
         commit_log = (
-            f"{attempt_label} 启动撞闪脚本——估算帧数 {decision.current_advances + diag_frames_since_ref} 帧"
-            f"（基准 {decision.current_advances} + 已过 {diag_frames_since_ref} 帧），{timing_label}"
+            f"{attempt_label} 启动撞闪脚本——估算帧数 {decision.current_advances} 帧"
+            f"（基准 {seed.current_advances} + 已过 {decision.current_advances - seed.current_advances} 帧），{timing_label}"
         )
         if self.config.debug_output:
             commit_log = f"[{time.strftime('%H:%M:%S')}] {commit_log}"
@@ -1666,13 +1694,15 @@ class AutoRngRunner:
             final_flash_frames=decision.flash_frames,
             trigger_advances=decision.trigger_advances,
         )
-        waited = time.perf_counter() - self._waiting_since if self._waiting_since is not None else None
+        wait_clock = self.services.monotonic if is_dex_script(self.config.advance_script_path) else time.perf_counter
+        waited = wait_clock() - self._waiting_since if self._waiting_since is not None else None
         self._waiting_since = None
         shiny_result = self._run_hit_script_text(text, path.name)
         # ── 诊断：脚本执行后已过时间和帧数 ──
         t_after_service = self.services.monotonic()
         self._trace.emit("hit.result", target=target.raw_target_advances, delay=self._target_delay(target),
                          trigger=decision.trigger_advances, start_adv=decision.current_advances,
+                         wait_remaining=self._wait_remaining if waited is not None else None,
                          flash=decision.flash_frames, wait_s=round(waited, 3) if waited is not None else None,
                          ref_age_s=round(elapsed_from_ref_to_service, 4),
                          duration_s=round(t_after_service-t_before_service, 4), script_id=script_id(text))
@@ -1733,6 +1763,7 @@ class AutoRngRunner:
         requires_manual_confirmation = (
             self.config.target_species in ROAMER_SPECIES
             or self.config.target_species in STARTER_SPECIES
+            or is_dex_script(self.config.advance_script_path)
         )
         if result.interval_seconds is None and requires_manual_confirmation:
             self._stop_for_unknown_shiny_result(path, error=result.error)

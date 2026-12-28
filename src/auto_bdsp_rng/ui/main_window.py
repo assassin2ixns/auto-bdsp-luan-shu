@@ -9429,7 +9429,7 @@ class MainWindow(QMainWindow):
             getattr(self, "_active_auto_rng_run_id", None) or uuid.uuid4().hex,
             (lambda line: manager.write("NS2", line, level="DEBUG")) if manager else None,
         )
-        trace.emit("run.start", build="3.4.5-ns2.1", game=self._profile_version.value,
+        trace.emit("run.start", build="3.4.5-ns2.2", game=self._profile_version.value,
                    species=config.target_species, seed_config=Path(seed_config_path).name,
                    npc=tracking_config.npc, roi=tracking_config.capture.roi,
                    threshold=tracking_config.capture.threshold, park=park, limit=config.max_advances,
@@ -9695,7 +9695,12 @@ class MainWindow(QMainWindow):
                 # dex opening. Never accept a first match from a narrower retry.
                 search_min = seed_result.current_advances
                 planned = max(0, (hint or search_min)-search_min)
-                width = 100_000 if checked == 7 else min(60_000_000, max(300_000, 3*planned+120_000))
+                coverage = seed_result.checked_coverage
+                if checked == 7 and coverage > 95_000:
+                    raise ValueError("短校正无法覆盖本段，改用完整测种")
+                width = 100_000 if checked == 7 else min(
+                    60_000_000, max(300_000, 3*planned+120_000, coverage+5000)
+                )
                 search_max = min(1 << 32, search_min + width)
                 state = state32_from_result(seed_result)
                 absolute = reidentify_unique(
@@ -10213,7 +10218,7 @@ class MainWindow(QMainWindow):
                     raise errors[0]
                 timeout_action = (
                     "停止自动流程并等待人工确认"
-                    if is_roamer or is_starter
+                    if is_roamer or is_starter or is_dex_script(config.advance_script_path)
                     else "按未出闪继续自动流程"
                 )
                 self.auto_rng_tab.captureLog.emit(

@@ -173,3 +173,90 @@ def test_shadow_capture_and_forced_full_are_independent(window, monkeypatch):
     assert options[0]["early_mode"] == "shadow" and "early_mode" not in options[1]
     with pytest.raises(ValueError, match="逃跑"):
         window._build_auto_rng_services(replace(config, escape_continue=True))
+
+
+@pytest.mark.parametrize("distance", [1, 5, 6, 29, 30, 59, 60, 61, 300, 400, 500])
+def test_exact_fixed_flash_wait_is_not_deducted_twice(distance):
+    runner, events, inputs = make_runner(distance)
+    clock = [0.0]
+    def sleep(seconds):
+        clock[0] += seconds
+    runner.services = replace(runner.services, monotonic=lambda: clock[0], sleep=sleep)
+    runner.run(max_steps=9)
+    hit, = [e for e in events if e["event"] == "hit.result"]
+    assert hit["wait_remaining"] == hit["start_adv"] == hit["trigger"] == distance
+    assert hit["wait_s"] == pytest.approx(distance * 1.018)
+    assert hit["flash"] == 60 and hit["delay"] == 96 and hit["target"] == distance + 156
+    assert len(inputs) == 1 and "_闪帧 = 60" in inputs[0]
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_late_or_stopped_counter_never_submits_a_hit(stop):
+    runner, events, inputs = make_runner(30)
+    clock = [0.0]
+    def sleep(seconds):
+        clock[0] += seconds + 50
+        if stop:
+            runner.stop()
+    runner.services = replace(runner.services, monotonic=lambda: clock[0], sleep=sleep)
+    runner.run(max_steps=8)
+    assert not inputs and not any(e["event"] == "hit.result" for e in events)
+    assert stop or any(e["event"] == "target_missed" for e in events)
+
+
+def test_unknown_ocr_retains_encounter_in_infinite_mode():
+    from auto_bdsp_rng.automation.auto_rng.models import ShinyCheckResult
+    runner, events, inputs = make_runner(60, loop_mode="infinite", shiny_threshold_seconds=4,
+                                         auto_reverse=True, reverse_script_path=ROOT/"reverse.txt")
+    clock = [0.0]
+    def sleep(seconds):
+        clock[0] += seconds
+    runner.services = replace(runner.services, monotonic=lambda: clock[0], sleep=sleep,
+                              run_hit_script_with_shiny_check=lambda *args: ShinyCheckResult(is_shiny=False))
+    assert runner.run(max_steps=12).phase == AutoRngPhase.FAILED
+    assert not inputs and sum(e["event"] == "hit.result" for e in events) == 1
+
+
+@pytest.mark.parametrize("cap,hold", [(False, 3068), (True, 3068), (True, 7500)])
+def test_long_plan_and_tail_with_virtual_clock(cap, hold):
+    # Synthetic response curves. Does not treat the old script's requests
+    # as observed advances or claim physical timings for Sinnoh taps.
+    runner, events, inputs = make_runner(4_200_145, verified_long=cap)
+    clock = [0.]
+    def sleep(seconds):
+        clock[0] += seconds
+    def play(text, path):
+        inputs.append(text)
+        if path == ADAPTIVE_NAME:
+            _, e = events[-2:]
+            clock[0] += 17 + e["count"] * (4.27 if e["mode"] == "national" else .35)
+    def identify(seed):
+        e = next(e for e in reversed(events) if e["event"] == "segment.plan")
+        assert seed.checked_blinks == e["checks"] and seed.checked_coverage == e["coverage"]
+        assert e["guard"] + e["reserve"] <= e["requested"]
+        assert e["count"] > 0
+        dt = 101.8 if e["checks"] == 12 else 61.08
+        clock[0] += dt
+        n = e["count"]
+        gain = {"national": 50+n*hold, "tap": 50+n*30, "sinnoh": 180+n*150, "sinnoh_hold": 180+n*2340}[e["mode"]]
+        return AutoRngSeedResult(STATE, current_advances=seed.current_advances+gain+round(dt/1.018))
+    runner.services = replace(runner.services, monotonic=lambda: clock[0], sleep=sleep,
+                              run_script_text=play, reidentify=identify)
+    runner.run(max_steps=120)
+    hit, = [e for e in events if e["event"] == "hit.result"]
+    assert hit["trigger"] == hit["start_adv"] == 4_200_145
+    plans = [e for e in events if e["event"] == "segment.plan"]
+    assert len(plans) <= (11 if cap else 15)
+    assert sum(e["requested"] <= 5000 for e in plans) <= 3
+    assert not any(e["event"] in ("target_missed", "position.fallback") for e in events)
+
+
+@pytest.mark.parametrize("bad", [STATE, SeedState32(14, 13, 15, 16)])
+def test_checked_inconsistent_or_stationary_result_forces_reseed(bad):
+    runner, events, inputs = make_runner(2050)
+    runner.services = replace(runner.services, capture_full_seed=lambda: AutoRngSeedResult(STATE),
+                              reidentify=lambda s: AutoRngSeedResult(bad, current_advances=int(bad != STATE)))
+    progress = runner.run(max_steps=5)
+    assert progress.phase == AutoRngPhase.SEARCH_TARGET and len(inputs) == 1
+    assert any(e["event"] == "position.fallback" for e in events)
+    assert not runner._locked_target

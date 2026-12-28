@@ -76,7 +76,7 @@ def test_ns2_build_and_clean_isolated_from_official(monkeypatch, builder, tmp_pa
     assert all(str(tmp_path / "build/ns2") in args for args in freezes[:2])
     assert str(tmp_path / "build/ns2/report") in freezes[2]
     assert [str(tmp_path / "dist/ns2/auto-bdsp-rng/ns2_report.exe"), "--help"] in calls
-    zip_path = tmp_path / "release" / f"auto-bdsp-rng-ns2-{builder.VERSION}-windows-x64.zip"
+    zip_path = tmp_path / "release" / f"auto-bdsp-rng-ns2-{builder.VERSION}-lab2-windows-x64.zip"
     with ZipFile(zip_path) as archive:
         files = archive.namelist()
         assert all(name.startswith("auto-bdsp-rng-ns2/") and "private_assets" not in name for name in files)

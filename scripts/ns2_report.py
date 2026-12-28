@@ -14,14 +14,16 @@ from statistics import mean
 
 MARKER = re.compile(r"\[DEBUG\]\s*\[NS2\]\s*")
 EVENTS = {
+    "target.lock", "position.result", "seed.failed", "reverse.error",
     "seed.script", "reverse.result", "round.start", "run.end", "run.error", "segment.plan", "segment.end", "segment.error", "segment.result",
     "seed.start", "seed.result", "search.result", "hit.result", "shiny.result", "target_missed", "cycle_no_candidate",
     "tail.wait", "distance.failed", "position.observation", "position.unique", "search.cache",
     "early.shadow", "early.used", "early.fallback", "early.skipped", "early.verified", "position.fallback",
 }
+TAIL = 5_000
 MODES = {"national": "全国", "tap": "短翻", "pair": "双页", "wait": "等待",
          "stock": "原版", "legacy": "原版", "swap": "换位", "switch": "仅换位", "open": "开关图鉴",
-         "sticks": "双摇杆"}
+         "sticks": "双摇杆", "sinnoh": "神奥短翻", "sinnoh_hold": "神奥长按"}
 METHODS = {"reseed", "checked12", "checked7", "regular"}
 SEED_METHODS = {"early", "fast", "manual", "regular", "full", "shadow", "reseed", "33", "40"}
 REASONS = {
@@ -59,6 +61,77 @@ def _phase_time(segments, key):
         return "—"
     coverage = "" if len(values) == len(segments) else f"（{len(values)}/{len(segments)} 段）"
     return f"{_fmt(sum(values))} 秒{coverage}"
+
+
+def _tail_lines(group):
+    """Count only batches started in the tail. Do not prorate a long batch,
+    extrapolate a wait from frames or join across a reseed or log gap.
+    """
+    lock = previous = remaining = planned = None
+    tail = {}
+    reseeded = False
+
+    def describe(wait=None, note=""):
+        if lock is None or not (tail or remaining is not None and 0 <= remaining <= TAIL):
+            return []
+        measured = [r["to_trigger"] for r in tail.values() if r["to_trigger"] is not None]
+        overshot = sum(n < 0 for n in measured)
+        coverage = f"{overshot}/{len(measured)} 段" if measured else "—"
+        return [f"  目标 {_fmt(lock[0])} · 尾段 ≤{TAIL:,} 帧  过帧 {len(tail)} 次，"
+                f"脚本 {_phase_time(tail.values(), 'script_s')}，段后定位 {_phase_time(tail.values(), 'position_s')}，"
+                f"等待 {_fmt(wait)} 秒，末次余量 {_fmt(remaining)} 帧，越界 {coverage}{note}"]
+
+    for event in group:
+        name = event["event"]
+        if lock is not None and event["seq"] != previous + 1:
+            yield from describe(note="（日志有缺口，仅统计连续部分）")
+            lock = None
+        previous = event["seq"]
+        trigger = _number(event.get("trigger"))
+        if name == "target.lock":
+            target = (_number(event.get("adv")), trigger)
+            if not reseeded and None not in target and target == lock:
+                continue
+            yield from describe()
+            lock, tail, remaining, reseeded, planned = target, {}, None, False, None
+            continue
+        if lock is None:
+            continue
+        if trigger is not None and lock[1] is not None and trigger != lock[1]:
+            yield from describe(note="（触发点改变）")
+            lock = None
+        elif name in {"target_missed", "cycle_no_candidate", "round.start"}:
+            yield from describe(note="（错过目标）" if name == "target_missed" else "")
+            lock = None
+        elif name == "seed.result":
+            reseeded = True
+        elif name in {"segment.plan", "segment.end", "segment.error", "segment.result"}:
+            number = event["segment"]
+            requested = _number(event.get("requested"))
+            if name == "segment.plan":
+                remaining = None
+                planned = number if requested is not None and 0 < requested <= TAIL else None
+                continue
+            if name == "segment.result":
+                reseeded |= event.get("method") == "reseed"
+                remaining = _number(event.get("to_trigger")) if event.get("measured") is True else None
+            if number != planned and (requested is None or not 0 < requested <= TAIL):
+                continue
+            row = tail.setdefault(number, dict(script_s=None, position_s=None, to_trigger=None))
+            for key in ("script_s", "position_s"):
+                if (value := _number(event.get(key))) is not None:
+                    row[key] = value
+            if name == "segment.result":
+                row["to_trigger"] = remaining
+        elif name == "tail.wait":
+            remaining = _number(event.get("remaining"))
+        elif name == "hit.result":
+            if (frames := _number(event.get("wait_remaining"))) is not None:
+                remaining = frames
+            wait = _number(event.get("wait_s"))
+            yield from describe(wait if wait is not None and wait >= 0 else None)
+            lock = None
+    yield from describe()
 
 
 def read_logs(paths):
@@ -209,18 +282,23 @@ def summarize(events):
                 lines.append(prefix + ("  无可靠实测" if result else "  缺定位结果"))
                 continue
             rows.append(row)
+            unit = ""
+            if mode in {"national", "sticks", "pair", "tap", "sinnoh", "sinnoh_hold"} and (row["count"] or 0) >= 1:
+                gain = row["net_est"] / row["count"] if row["net_est"] is not None else None
+                unit = f"每次估计净推进 {_fmt(gain)} 帧（含菜单），"
             lines.append(prefix + f"  {row['method']}  预计 {_fmt(row['predicted'])} 帧，"
                          f"实测 {_fmt(row['delta'])} 帧，估算净速 {_fmt(row['net_fps_est'])} 帧/秒，"
-                         f"距触发 {_fmt(row['to_trigger'])} 帧")
+                         f"{unit}距触发 {_fmt(row['to_trigger'])} 帧")
         if segment_times:
             lines.append(f"  本轮 {len(segment_times)} 段，过帧脚本合计 {_phase_time(segment_times, 'script_s')}，"
                          f"段后定位合计 {_phase_time(segment_times, 'position_s')}（可包含重测种）")
+        lines.extend(_tail_lines(group))
     lines.append(f"共 {len(run_numbers)} 次运行，{len(groups)} 轮，{len(rows)} 个实测段。"
                  "实测推进含定位期间的自然推进，净速为扣除自然推进后的估计。")
     modes = defaultdict(list)
     for row in rows:
         if (row["script_s"] or 0) > 0 and (row["net_est"] or 0) > 0 and (row["net_fps_est"] or 0) > 0:
-            stick = row["stick_ms"] if row["mode"] == "pair" else None
+            stick = row["stick_ms"] if row["mode"] in {"pair", "sticks"} else None
             modes[row["mode"], stick, row["probe"]].append(row)
     for (mode, stick, probe), batch in modes.items():
         speed = sum(r["net_est"] for r in batch) / sum(r["script_s"] for r in batch)

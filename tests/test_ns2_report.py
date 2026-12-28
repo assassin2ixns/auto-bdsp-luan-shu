@@ -174,3 +174,65 @@ def test_sticks_errors_and_hit_duration(tmp_path):
                  "直接等待 101 帧", "双摇杆 × 4", "脚本异常", "运行异常结束", "1 次测种缺结果记录",
                  "采集 1 次，均值 95.87 秒", "计算 1 次，均值 0.02 秒"):
         assert item in text
+
+
+def test_tail_relocks_across_midnight_and_ignores_incoming_long_batch(tmp_path):
+    start = tmp_path / "run_01.log"
+    end = tmp_path / "run_02.log"
+    start.write_text(
+        _row(1, "target.lock", adv=11156, trigger=11000) +
+        _row(2, "segment.plan", requested=11000, mode="national", count=2) +
+        _row(3, "segment.result", method="checked7", measured=True, delta=6000, to_trigger=5000,
+             script_s=22, position_s=55, net_est=5920) +
+        _row(4, "segment.plan", segment=2, requested=5000, mode="sinnoh", count=2) +
+        _row(5, "segment.end", segment=2, script_s=20), encoding="utf-8")
+    end.write_text(
+        _row(6, "position.result", segment=2, adv=9150) +
+        _row(7, "segment.result", segment=2, method="checked7", measured=True,
+             delta=3150, net_est=3080, to_trigger=1850, script_s=20, position_s=50) +
+        _row(8, "search.result", segment=2, reachable=2) +
+        _row(9, "target.lock", segment=2, adv=11156, trigger=11000) +
+        _row(10, "segment.plan", segment=3, requested=1850, mode="tap", count=40) +
+        _row(11, "segment.result", segment=3, method="checked7", measured=True, delta=1550,
+             script_s=24.2, position_s=58, to_trigger=300) +
+        _row(12, "hit.result", segment=3, trigger=11000, wait_remaining=297, wait_s=302.1),
+        encoding="utf-8")
+    events, _ = report.read_logs([end, start])
+    lines, rows = report.summarize(events)
+    tail, = [line for line in lines if "尾段 ≤" in line]
+    assert "目标 11,156" in tail and "过帧 2 次，脚本 44.2 秒，段后定位 108 秒" in tail
+    assert "等待 302.1 秒，末次余量 297 帧，越界 0/2 段" in tail
+    assert any("神奥短翻" in line and "每次估计净推进 1,540 帧" in line for line in lines)
+    assert any("短翻 × 40" in line and "每次估计净推进 —" in line for line in lines)
+    assert rows[1]["mode"] == "sinnoh" and list(rows[1]) == list(report.COLUMNS)
+
+
+def test_tail_never_merges_reseed_missed_target_missing_events_or_orphan_wait(tmp_path):
+    path = tmp_path / "run_test.log"
+    path.write_text(
+        _row(1, "target.lock", adv=4600, trigger=4444) +
+        _row(2, "segment.plan", requested=4444) +
+        _row(3, "segment.end", script_s=16.3) +
+        _row(4, "seed.result", duration_s=300) +
+        _row(5, "segment.result", method="reseed", measured=False, position_s=300.1) +
+        _row(6, "target.lock", segment=2, adv=4600, trigger=4444) +
+        _row(7, "segment.result", segment=2, requested=4420, measured=True, delta=4425, to_trigger=-5) +
+        _row(8, "target_missed", segment=2) +
+        _row(9, "target.lock", segment=3, adv=5000, trigger=4844) +
+        _row(10, "segment.plan", segment=3, requested=4844) +
+        _row(11, "segment.end", segment=3, script_s=28) +
+        _row(13, "hit.result", segment=3, wait_s=666) +
+        _row(14, "target.lock", segment=4, adv=400, trigger=244) +
+        _row(15, "tail.wait", segment=4, remaining=244) +
+        _row(16, "hit.result", segment=4, wait_s=248.4) +
+        _row(17, "target.lock", turn=2, adv=400, trigger=244) +
+        _row(18, "hit.result", turn=2, wait_remaining=230, wait_s=234.1) +
+        _row(19, "hit.result", turn=2, wait_remaining=400, wait_s=669), encoding="utf-8")
+    events, _ = report.read_logs([path])
+    lines, _ = report.summarize(events)
+    a, b, c, d, e = [line for line in lines if "尾段 ≤" in line]
+    assert "脚本 16.3 秒，段后定位 300.1 秒" in a and "末次余量 —" in a
+    assert "末次余量 -5 帧，越界 1/1 段（错过目标）" in b
+    assert "脚本 28 秒，段后定位 —，等待 —" in c and "日志有缺口" in c
+    assert "过帧 0 次" in d and "等待 248.4 秒，末次余量 244 帧" in d
+    assert "过帧 0 次" in e and "等待 234.1 秒，末次余量 230 帧" in e
