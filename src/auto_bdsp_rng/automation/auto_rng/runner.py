@@ -1181,7 +1181,7 @@ class AutoRngRunner:
                     and values.get("net_est") is not None and values["position_s"] >= 0):
                 correction = max(0, (values["span_s"] or 0) - values["script_s"])
                 feedback = self._dex.observe(plan, values["delta"], values["script_s"],
-                                             correction_seconds=correction)
+                                             correction_seconds=correction, first_check=method == "checked7")
             else:
                 self._dex.discard(plan)
                 feedback = "位置或计时未能核实，本段不参与自适应学习"
@@ -1223,6 +1223,7 @@ class AutoRngRunner:
         if is_dex_script(path) and 0 < requested <= TAIL_DISTANCE:
             floor = blink_reserve(seed.seed, seed.current_advances + requested)
         plan = self._dex.plan(path, text, requested, switch=self._need_sync_switch, blink_floor=floor,
+                              fast_tail=self._park and self.config.park_fast_tail,
                               cap=2_000_000 if self.config.verified_long else 800_000)
         if plan is not None:
             if (not self.services.allow_checked or seed.npc or seed.after_exit_reseed
@@ -1759,7 +1760,7 @@ class AutoRngRunner:
             self._stop_for_unknown_shiny_result(path)
             return
         # 无闪符检测结果时，若开启了自动反查仍然执行
-        if self.config.auto_reverse and self.config.reverse_script_path is not None:
+        if self.config.auto_reverse and (self.config.reverse_script_path is not None or self._park):
             self._last_shiny_interval = None
             self._last_used_delay = self._target_delay()
             self._set_progress(
@@ -2121,6 +2122,18 @@ class AutoRngRunner:
             last_script_path=path,
         )
 
+    def _pause_lookup(self, reason: str) -> None:
+        # The encounter may already have been caught. Do not start the reset
+        # macro, mark it as a definite miss or clear the sealed checkpoint.
+        if self.should_stop():
+            return
+        self._trace.emit("reverse.paused", reason=reason, delay=self._last_used_delay)
+        self._set_progress(
+            AutoRngPhase.FAILED, reason, summary="反查未确认，已暂停并保留本局",
+            context=reason + " 未更新 delay，未读档。请先核对游戏画面和异色标志，再决定是否保留。",
+            level="WARNING",
+        )
+
     def _reverse_lookup(self) -> None:
         """运行反查脚本 → OCR → 搜索 → 输出候选个体。"""
         seed = self._require_seed()
@@ -2129,6 +2142,9 @@ class AutoRngRunner:
             self._set_progress(AutoRngPhase.LOOP_CHECK, "目标尚未锁定，跳过反查")
             return
         service = self.services.run_reverse_lookup
+        if self._park and (service is None or self.config.reverse_script_path is None):
+            self._pause_lookup("缺少自动反查服务或脚本。")
+            return
         interval = self._last_shiny_interval
         used_delay = (
             self._last_used_delay
@@ -2151,6 +2167,9 @@ class AutoRngRunner:
         except Exception as exc:
             self._trace.emit("reverse.error", reason=type(exc).__name__, duration_s=round(time.perf_counter()-started, 3))
             if self.should_stop():
+                return
+            if self._park:
+                self._pause_lookup(f"自动反查异常，{exc}")
                 return
             self._locked_target = None
             self._history("cycle_result", False, interval, None, used_delay)
@@ -2222,6 +2241,15 @@ class AutoRngRunner:
                     f"具体原因：已取得能力值，但目标推进前后 {window:,} 帧内没有匹配个体。\n"
                     "处理建议：核对识别结果、目标和反查范围；本轮保留原 delay 设置。"
                 )
+        if self._park:
+            if (not normalized_delays or (isinstance(result, ReverseLookupResult) and
+                    (not result.candidates or result.stats_recognized is False or result.search_performed is False))):
+                self._pause_lookup(lookup_context if not normalized_delays else "反查记录与候选不一致。")
+                return
+            if (isinstance(result, ReverseLookupResult) and not unique_shiny
+                    and any(getattr(c, "shiny", 0) in (1, 2) for c in result.candidates)):
+                self._pause_lookup("多个匹配个体中包含异色，无法确定实际命中。")
+                return
         self._set_progress(
             AutoRngPhase.REVERSE_LOOKUP, "反查结束，匹配 delay=" + str(normalized_delays),
             summary=f"反查完成，找到 {candidate_count} 个匹配个体" if candidate_count is not None else "反查完成",

@@ -10397,7 +10397,55 @@ class MainWindow(QMainWindow):
             used_delay = int(config.fixed_delay if target_delay is None else target_delay)
             text = path.read_text(encoding="utf-8")
             log("[自动反查] 运行反查脚本…")
-            run_script_text_service(text, path.name)
+            script_result = run_script_text_service(text, path.name)
+            if guarded_park:
+                from auto_bdsp_rng.gen8_static.models import StateFilter
+                from auto_bdsp_rng.automation.auto_rng.ns2_trace import script_id
+                from auto_bdsp_rng.ui.ns2_reverse import ReverseReader, matching_states
+
+                def check_reverse():
+                    search_cancellation.check()
+                    if self._capture_cancel.is_set() or self._is_closing:
+                        raise SearchCancelled("自动反查已停止")
+                    if frame_generation != self._video_source_generation:
+                        raise RuntimeError("视频源已改变，停止自动反查")
+
+                check_reverse()
+                AutoRngRunner._require_completed(script_result)
+                start, end, count = _reverse_lookup_search_span(
+                    target.raw_target_advances, config.reverse_lookup_window)
+                lead = search_criteria.lead
+                if getattr(target, "sync_source", None) == "sync":
+                    if getattr(target, "sync_nature", None) is None:
+                        raise RuntimeError("缺少实际同步性格，暂停反查")
+                    lead = int(target.sync_nature)
+                criteria = replace(search_criteria, seed=seed_pair_from_result(seed_result),
+                                   initial_advances=start, max_advances=count, lead=lead,
+                                   shiny_mode="any", state_filter=StateFilter())
+                group = _reverse_lookup_group_descriptions(criteria.record.description)
+                records = [record for record in get_static_encounters()
+                           if record.description in group and record.category == criteria.record.category]
+                if not records:
+                    raise RuntimeError("无法确认反查目标组")
+                reader = ReverseReader(
+                    regions=ocr_region_config, trace=trace, directory=manager.directory,
+                    log=log, check=check_reverse,
+                    capture=lambda: self._capture_preview_frame_for_config(tracking_config.capture),
+                    turn=lambda: self._send_easycon_right(log_details=False),
+                )
+                context = dict(script=path.name, script_id=script_id(text), start=start, end=end,
+                               species=group, target=int(target.raw_target_advances),
+                               delay=used_delay, lead=int(lead))
+                trace.emit("reverse.inspect", **context)
+                result, history = reader.inspect(
+                    lambda values, nature, characteristic: matching_states(
+                        criteria, records, _compute_stat, search_cancellation, values, nature, characteristic),
+                    target=int(target.raw_target_advances), delay=used_delay, context=context,
+                )
+                check_reverse()
+                publish_history_event(history_archive, emit_history, "reverse_lookup_results",
+                                      history, cancelled=search_cancellation.is_cancelled)
+                return result
             time.sleep(1.0)
 
             # OCR 笔记页 → 性格 + 个性；个性 ROI 无法匹配标准词时全图重试。

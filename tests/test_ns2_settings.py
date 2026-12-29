@@ -40,6 +40,7 @@ def test_ns2_default_and_cancel_preserve_legacy_settings(app, tmp_path):
     dialog = panel.strategy_dialog
 
     def edit_then_cancel():
+        dialog.park_fast_tail.setChecked(False)
         dialog.set_lab_values("fast", True)
         dialog.reseed_threshold_frames.setValue(200_000)
         dialog.cancel_button.click()
@@ -47,6 +48,7 @@ def test_ns2_default_and_cancel_preserve_legacy_settings(app, tmp_path):
     QTimer.singleShot(0, edit_then_cancel)
     panel.strategy_settings_button.click()
     verify(panel, ("off", False))
+    assert panel.build_config().park_fast_tail
     assert panel.build_config().reseed_threshold_frames == 100_000
     assert not saved.contains("ns2_early_mode")
     assert not saved.contains("ns2_verified_long")
@@ -62,6 +64,7 @@ def test_ns2_commit_reopen_and_restore_are_transactional(app, tmp_path, mode, ch
     def accept():
         dialog.early_mode.setCurrentIndex(dialog.early_mode.findData(mode))
         dialog.verified_long.setChecked(checked)
+        dialog.park_fast_tail.setChecked(False)
         dialog.reseed_threshold_frames.setValue(123_456)
         dialog.ok_button.click()
 
@@ -73,6 +76,7 @@ def test_ns2_commit_reopen_and_restore_are_transactional(app, tmp_path, mode, ch
     restored_settings = settings(tmp_path)
     restored = AutoRngPanel(script_dir=tmp_path, settings=restored_settings)
     verify(restored, (mode, checked))
+    assert not restored.build_config().park_fast_tail
     assert restored.build_config().reseed_threshold_frames == 123_456
     reopened = restored.strategy_dialog
 

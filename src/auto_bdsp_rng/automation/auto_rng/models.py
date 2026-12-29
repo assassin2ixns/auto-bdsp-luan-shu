@@ -99,6 +99,7 @@ class AutoRngConfig:
     early_mode: str = "off"
     verified_long: bool = False
     park_keep_awake: bool = True
+    park_fast_tail: bool = True
 
 
 @dataclass(frozen=True)

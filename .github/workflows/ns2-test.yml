@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   windows-x64:
@@ -46,3 +47,30 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+      # Lab 3 artifact 18113774436. Only the download is optional after expiry.
+      - name: Fetch original Lab 3 runtime for compatibility tests
+        id: lab3
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ns2-windows-x64
+          run-id: "52446522732"
+          github-token: ${{ github.token }}
+          path: build/ns2/previous-lab3
+      - name: Prepare side-by-side executable and check packaged OCR
+        shell: pwsh
+        run: |
+          $params = @()
+          if ('${{ steps.lab3.outcome }}' -eq 'success') {
+            $params = @('--previous', 'build/ns2/previous-lab3')
+          } else {
+            Write-Warning 'Lab 3 artifact unavailable. Testing only against the current runtime.'
+          }
+          & .\.venv\Scripts\python.exe scripts/build_ns2_patch.py @params
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ns2-lab3-p1-patch-windows-x64
+          path: release/lab3-p1/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1

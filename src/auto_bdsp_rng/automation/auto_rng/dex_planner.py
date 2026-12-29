@@ -121,6 +121,7 @@ class DexPlan:
     upper: float = 0
     tail_step: int = 0
     reason: str = ""
+    refined: bool = False
 
     @property
     def coverage(self) -> int:
@@ -148,7 +149,8 @@ class DexPlan:
         return (f"NS2 {tail}{'试翻' if self.probe else '分段'} · {_LABELS[self.mode]}{cadence}{counts}，"
                 f"距触发 {self.requested:,}，单段上限 {self.cap:,}，本段预计推进 {self.expected:,}，"
                 f"预计剩余 {self.requested - self.expected:,}，保护预算 {self.guard:,}，校正预留 {self.reserve:,}，"
-                f"{'本段换位' if self.switch else '保持队首'}")
+                f"{'本段换位' if self.switch else '保持队首'}"
+                + (f"，{self.reason}" if self.refined else ""))
 
 
 @dataclass(frozen=True)
@@ -288,10 +290,34 @@ class DexPlanner:
         """Keep the run's measured rates but never carry the tail quota to a new target."""
         self._tail_steps = tail_steps
         self._poor_short = 0
+        self._tail_slope: float | None = None
+
+    def _refine_short(self, plan: DexPlan, floor: int) -> DexPlan:
+        """Spend spare room on the *existing* second visit, never skip its position check.
+
+        The full dex's L transitions add a significant fixed component. Dividing
+        this by the sample count underestimates a shorter visit. Charge the full
+        480 up front and also enforce a second, high-per-page envelope. This is
+        an empirical option, not a guarantee. Never extrapolate to a lone tap.
+        """
+        slope, self._tail_slope = self._tail_slope, None
+        if (slope is None or not 0 < floor <= 260 or plan.mode != "sinnoh"
+                or plan.switch or plan.tail_step != 2 or self._stalls or self._poor_short
+                or not 2 <= plan.count < 5 or plan.requested > 2_100):
+            return plan
+        room = min(plan.requested - plan.reserve, plan.cap)
+        upper = max(190, ceil(slope * 1.30))
+        for count in range(min(5, plan.count + 2), plan.count, -1):
+            guard = max(480 + upper * count, 180 + 250 * count)
+            if guard <= room:
+                return replace(plan, count=count, expected=480 + round(slope * count),
+                               guard=guard, unit=slope, upper=upper, probe=False, refined=True,
+                               reason=f"同局实测短翻 {plan.count}→{count} 次，保留 7 眨校正")
+        return plan
 
     def plan(
         self, path: Path | str, text: str, requested: int, *, switch: bool = False, cap: int = 800_000,
-        blink_floor: int = 0,
+        blink_floor: int = 0, fast_tail: bool = False,
     ) -> DexPlan | None:
         if not is_dex_script(path):
             return None
@@ -353,10 +379,13 @@ class DexPlanner:
                            "按保护上界限次" if mode in _SHORT else "按实测分段" if rate.samples else "首批试翻")
         if plan.wait_only:
             return plan
+        if fast_tail:
+            plan = self._refine_short(plan, blink_floor)
         return replace(plan, text=_render(stock, plan))
 
     def discard(self, plan: DexPlan) -> None:
         """Abandon a batch with no trustworthy position. Never learn from a reset."""
+        self._tail_slope = None
         self._tail_steps = max(self._tail_steps, plan.tail_step)
         if plan.mode in _SINNOH:
             self._disabled.update(_SINNOH)
@@ -366,8 +395,10 @@ class DexPlanner:
             self._rates[plan.mode] = _Rate.initial(plan.mode)
 
     def observe(
-        self, plan: DexPlan, actual: int, elapsed_seconds: float, *, correction_seconds: float = 0
+        self, plan: DexPlan, actual: int, elapsed_seconds: float, *, correction_seconds: float = 0,
+        first_check: bool = True,
     ) -> str:
+        self._tail_slope = None
         if plan.tail_step:
             self._tail_steps = max(self._tail_steps, plan.tail_step)
         label = f"NS2 {_LABELS[plan.mode]} × {plan.count:,}，预计 {plan.expected:,}，校正差值 {actual:,}"
@@ -406,10 +437,20 @@ class DexPlanner:
             if plan.mode in _TIMINGS:
                 return label + f"，{_LABELS[plan.mode]}异常，退回全国长按"
             return label + "，超出预期，撤销本模式校准"
+        # The short-return model has a different intercept. Never feed its
+        # slope back into the long-run page model for the following round.
+        if plan.refined:
+            return label + f"，同局短翻净推进 {net} 帧，距触发还剩 {plan.requested - actual} 帧，不跨轮学习"
         if plan.count < profile.minimum_sample:
             return label + "，样本过短，保留原估计"
         rate = self._rates[plan.mode]
         drift = rate.update(gain, plan.mode)
+        if (first_check and not drift and plan.mode == "sinnoh" and plan.tail_step == 1
+                and not plan.switch and 8 <= plan.count <= 18 and 15 <= elapsed_seconds <= 40
+                and 0 < correction_seconds <= 125 and not self._stalls):
+            slope = (net - 480) / plan.count
+            if 120 <= slope <= 165:
+                self._tail_slope = slope
         if plan.mode in _TIMINGS:
             # Compare motion-only time; a short probe pays the whole menu and
             # swap cost once and would otherwise systematically lose.

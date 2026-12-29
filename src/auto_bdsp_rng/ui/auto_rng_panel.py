@@ -322,7 +322,7 @@ class AutoRngStrategyDialog(QDialog):
             if label is not None:
                 label.setToolTip(tooltip)
         layout.addLayout(self.form)
-        lab = QGroupBox("NS2 实验 3 · 普通定点，NPC 为 0")
+        lab = QGroupBox("NS2 实验 3 P1 · 普通定点，NPC 为 0")
         extra = QFormLayout(lab)
         self.early_mode = QComboBox()
         self.early_mode.addItem("原版 40 眨", "off")
@@ -344,6 +344,13 @@ class AutoRngStrategyDialog(QDialog):
             "撞闪前 20 秒停用。若 L 会触发对话或其他操作，请取消勾选。"
         )
         extra.addRow("玫瑰公园", self.park_keep_awake)
+        self.park_fast_tail = QCheckBox("按本局实测优化第二段神奥短翻")
+        self.park_fast_tail.setChecked(True)
+        self.park_fast_tail.setToolTip(
+            "仅对启用神奥收尾的 NS2 模板生效。首段短翻经 7 眨校正且样本合适时，"
+            "第二段最多多翻 2 次，仍会校正。实测波动可能越过目标，取消勾选可恢复原策略。"
+        )
+        extra.addRow("尾段加速", self.park_fast_tail)
         info = QLabel(
             "玫瑰公园可选择 NS2 自适应、双摇杆或双页过帧脚本。\n"
             "NS2 模板中断后点开始，可核实队首并恢复同一局。\n"
@@ -419,6 +426,7 @@ class AutoRngStrategyDialog(QDialog):
     def restore_defaults(self) -> None:
         self.set_lab_values("off", False)
         self.park_keep_awake.setChecked(True)
+        self.park_fast_tail.setChecked(True)
         self.set_values(
             DEFAULT_RESEED_THRESHOLD_FRAMES,
             DEFAULT_REIDENTIFY_MAX_ATTEMPTS,
@@ -1356,6 +1364,7 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
         original_values = self.strategy_dialog.values()
         original_lab = self.strategy_dialog.lab_values()
         original_light = self.strategy_dialog.park_keep_awake.isChecked()
+        original_tail = self.strategy_dialog.park_fast_tail.isChecked()
         result = self.strategy_dialog.exec()
         if result == QDialog.DialogCode.Accepted:
             self._save_strategy_settings()
@@ -1363,6 +1372,7 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
         self.strategy_dialog.set_values(*original_values)
         self.strategy_dialog.set_lab_values(*original_lab)
         self.strategy_dialog.park_keep_awake.setChecked(original_light)
+        self.strategy_dialog.park_fast_tail.setChecked(original_tail)
 
     def _build_script_group(self) -> QGroupBox:
         group = QGroupBox()
@@ -3704,6 +3714,7 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
             early_mode=self.strategy_dialog.early_mode.currentData(),
             verified_long=self.strategy_dialog.verified_long.isChecked(),
             park_keep_awake=self.strategy_dialog.park_keep_awake.isChecked(),
+            park_fast_tail=self.strategy_dialog.park_fast_tail.isChecked(),
             reidentify_max_attempts=self.reidentify_max_attempts.value(),
             reidentify_failure_policy=str(self.reidentify_failure_policy.currentData()),
             reidentify_seed_max_attempts=self.reidentify_seed_max_attempts.value(),
@@ -3953,6 +3964,7 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
         s.setValue("ns2_early_mode", mode)
         s.setValue("ns2_verified_long", checked)
         s.setValue("ns2_park_keep_awake", self.strategy_dialog.park_keep_awake.isChecked())
+        s.setValue("ns2_park_fast_tail", self.strategy_dialog.park_fast_tail.isChecked())
         s.setValue("reseed_threshold_frames", self.reseed_threshold_frames.value())
         s.setValue("reidentify_max_attempts", self.reidentify_max_attempts.value())
         s.setValue("reidentify_failure_policy", self.reidentify_failure_policy.currentData())
@@ -4077,6 +4089,9 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
         )
         self.strategy_dialog.park_keep_awake.setChecked(
             str(s.value("ns2_park_keep_awake", True)).lower() in ("true", "1")
+        )
+        self.strategy_dialog.park_fast_tail.setChecked(
+            str(s.value("ns2_park_fast_tail", True)).lower() in ("true", "1")
         )
         if s.contains("reseed_threshold_frames"):
             self.reseed_threshold_frames.setValue(
