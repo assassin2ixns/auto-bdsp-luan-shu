@@ -54,7 +54,7 @@ def build_ns2(*, clean: bool) -> int:
     try:
         BUILD_DIR = ROOT / "build" / "ns2"
         DIST_DIR = ROOT / "dist" / "ns2" / APP_NAME
-        ZIP_PATH = RELEASE_DIR / f"{NS2_NAME}-{VERSION}-lab2-windows-x64.zip"
+        ZIP_PATH = RELEASE_DIR / f"{NS2_NAME}-{VERSION}-lab3-windows-x64.zip"
         if clean:
             for path in (BUILD_DIR, DIST_DIR.parent):
                 if path.exists():
@@ -442,7 +442,7 @@ def prepare_ns2_package() -> None:
     if guide.is_file():
         shutil.copy2(guide, DIST_DIR / "NS2.md")
     (DIST_DIR / "README.txt").write_text(
-        f"NS2 测试版 2，基于 auto-bdsp-rng {VERSION}。\n"
+        f"NS2 测试版 3，基于 auto-bdsp-rng {VERSION}。\n"
         f"请完整解压到单独的文件夹，再双击 {EXE_NAME}.exe。\n"
         "请保留同目录的 _internal、script 和 docs 等文件夹。运行时仍需采集卡和串口手柄。\n"
         "内置更新指向上游项目。为保留测试功能，请勿安装上游更新。\n"

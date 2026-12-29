@@ -1,4 +1,9 @@
 from __future__ import annotations
+from auto_bdsp_rng.automation.auto_rng.ns2_resume import (
+    ResumeJournal, capture_with_watchdog, resume_path, task_key,
+)
+from auto_bdsp_rng.automation.auto_rng.dex_planner import is_dex_script
+from auto_bdsp_rng.ui.ns2_resume import choose_resume
 from auto_bdsp_rng.ui.table_workbench import ResultItem, TableWorkbench
 from auto_bdsp_rng.ui.static_result_items import StatDisplayMode, StatResultItem
 from auto_bdsp_rng.ui.background_search import BackgroundSearch
@@ -20,7 +25,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -7961,6 +7966,7 @@ class MainWindow(QMainWindow):
     def _read_render_preview_frame(self, request: object) -> object:
         generation, source_identity, config, config_error, image_result = request  # type: ignore[misc]
         frame = self._read_live_preview_frame(config)
+        captured_at = getattr(self._preview_capture, "latest_frame_at", 0.0)
         preview = None
         annotation_error = None
         annotated = frame
@@ -7974,6 +7980,8 @@ class MainWindow(QMainWindow):
                 annotation_error = exc
         capture = self._preview_capture
         obs = capture is not None and capture.keep_open_for_preview and not self._video_source_connected
+        # Keep legacy preview tuple shape. Mismatched/tardy frames never authorize controller input.
+        self._ns2_light_sample = (id(frame), captured_at, getattr(config, "eye_image_path", None))
         return generation, source_identity, frame, annotated, preview, config_error, annotation_error, obs
 
     def _consume_preview_result(self, result: tuple[bool, object]) -> None:
@@ -8000,6 +8008,9 @@ class MainWindow(QMainWindow):
             self._write_run_log(
                 "视频源", LogMessage(f"预览识别框绘制失败，已回退到原始画面: {annotation_error}", summary="识别框暂时无法显示，已恢复原始画面"), level="WARNING",
             )
+        light_preview = getattr(self, "_ns2_light_preview", None)
+        if light_preview is not None:
+            light_preview(frame, preview)
         self.video_overlay.set_match_score(None if preview is None else preview.match_score)
         self._refresh_preview_presentation()
         if self._picture_in_picture is not None and self._picture_in_picture.isVisible():
@@ -8504,6 +8515,7 @@ class MainWindow(QMainWindow):
         self,
         capture_config: BlinkCaptureConfig,
         run_script_text: Callable[[str, str], object],
+        *, ns2_diagnostic=None,
     ) -> bool:
         """Recover the Switch zoom overlay without sharing VideoCapture with preview."""
         preview_was_running = bool(self._call_on_ui_thread(self._pause_auto_preview_for_capture))
@@ -8514,6 +8526,8 @@ class MainWindow(QMainWindow):
                 lambda: self._capture_preview_frame_for_config(capture_config),
                 run_script_text,
                 should_stop=self._capture_cancel.is_set,
+                **({"ns2_confirm": True, "ns2_diagnostic": ns2_diagnostic}
+                   if ns2_diagnostic is not None else {}),
             )
         finally:
             self._call_on_ui_thread(lambda: self._restore_auto_preview_after_capture(preview_was_running))
@@ -8521,7 +8535,8 @@ class MainWindow(QMainWindow):
     def _start_auto_rng(self, config: AutoRngConfig) -> None:
         if not self._ensure_automation_start_available():
             return
-        if config.start_phase == AutoRngPhase.REIDENTIFY:
+        if (config.start_phase == AutoRngPhase.REIDENTIFY
+                and not (is_dex_script(config.advance_script_path) and resume_path().exists())):
             try:
                 self._current_auto_rng_seed_result()
             except ValueError as exc:
@@ -8630,6 +8645,12 @@ class MainWindow(QMainWindow):
             self.run_records_tab.set_session_context("自动定点", target_label)
             self.run_records_tab.set_active_round(None)
             services = self._build_auto_rng_services(config)
+            if services.journal is not None:
+                services = choose_resume(self, config, services)
+                if services is None:
+                    self.auto_rng_tab.set_phase_text("已取消，保留断点")
+                    self._ns2_light_preview = None
+                    return
             history_archive = self.history_tab._archive
             emit_history = self.autoHistoryEvent.emit
             runner = AutoRngRunner(config, services=services)
@@ -8765,6 +8786,7 @@ class MainWindow(QMainWindow):
     def _handle_auto_rng_run_state_changed(self, running: bool) -> None:
         self.video_overlay.set_automatic(running)
         if not running:
+            self._ns2_light_preview = None
             self.video_overlay.finish_capture()
         if running:
             self._qq_task_details["自动定点"] = ""
@@ -9379,7 +9401,7 @@ class MainWindow(QMainWindow):
         from auto_bdsp_rng.automation.auto_rng.dex_planner import DexPlanner, is_dex_script
         from auto_bdsp_rng.automation.auto_rng.ns2_trace import Ns2Trace, seed_hex
         from auto_bdsp_rng.rng_core.generators import BDSPXorshift
-        from auto_bdsp_rng.rng_core.ns2_reidentify import reidentify_unique, seed_distance
+        from auto_bdsp_rng.rng_core.ns2_reidentify import reidentify_resilient, reidentify_unique, seed_distance
 
         frame_generation = self._video_source_generation
         search_cancellation = SearchCancellation()
@@ -9429,10 +9451,42 @@ class MainWindow(QMainWindow):
             getattr(self, "_active_auto_rng_run_id", None) or uuid.uuid4().hex,
             (lambda line: manager.write("NS2", line, level="DEBUG")) if manager else None,
         )
-        trace.emit("run.start", build="3.4.5-ns2.2", game=self._profile_version.value,
+        from auto_bdsp_rng.automation.auto_rng.park_light import ParkLight
+
+        guarded_park = park and is_dex_script(path)
+        park_light = None
+        self._ns2_light_preview = None
+        if guarded_park and config.park_keep_awake:
+            def light_stopped():
+                return (search_cancellation.is_cancelled() or self._capture_cancel.is_set()
+                        or self._is_closing or not self._video_source_connected
+                        or self._video_source_generation != frame_generation
+                        or self._active_auto_rng_run_id != trace.run_id)
+
+            def light_send(phase, allowed):
+                if self._automation_script_busy() or self.seed_config_editor.active:
+                    return False
+                return self.easycon_tab.request_capture_keep_awake(
+                    0, 0, duration_ms=CAPTURE_KEEP_AWAKE_PRESS_MS, phase=phase, allowed=allowed,
+                )
+
+            park_light = ParkLight(threshold=tracking_config.capture.threshold,
+                                   stopped=light_stopped, send=light_send, emit=trace.emit)
+
+            def light_preview(frame, preview):
+                key, taken, template = getattr(self, "_ns2_light_sample", (None, 0, None))
+                valid = (key == id(frame) and preview is not None
+                         and template == tracking_config.capture.eye_image_path
+                         and preview.roi == tracking_config.capture.roi)
+                park_light.preview(taken, preview.match_score if valid else None)
+
+            self._ns2_light_preview = light_preview
+
+        trace.emit("run.start", build="3.4.5-ns2.3", game=self._profile_version.value,
                    species=config.target_species, seed_config=Path(seed_config_path).name,
                    npc=tracking_config.npc, roi=tracking_config.capture.roi,
                    threshold=tracking_config.capture.threshold, park=park, limit=config.max_advances,
+                   park_keep_awake=park_light is not None,
                    early=config.early_mode if quiet else "off", verified_long=config.verified_long and park,
                    delay_strategy=config.delay_strategy, flash=config.fixed_flash_frames,
                    max_wait=config.max_wait_frames, reseed_threshold=config.reseed_threshold_frames,
@@ -9546,6 +9600,31 @@ class MainWindow(QMainWindow):
                 f"{label} 搜索范围 {search_text}，后端 {backend}，计算耗时 {elapsed_seconds:.3f}s"
             )
 
+        def collect_blinks(capture_config, **kwargs):
+            if not guarded_park:
+                return capture_player_blinks(capture_config, **kwargs)
+            return capture_with_watchdog(capture_player_blinks, capture_config, trace=trace, **kwargs)
+
+        def capture_callbacks(phase: str):
+            complete = False
+
+            def store_frame(frame: object) -> None:
+                if park_light is not None and not complete:
+                    park_light.capture(phase)
+                self._publish_auto_capture_frame(frame, generation=frame_generation)
+
+            def store_progress(done: int, total: int) -> None:
+                nonlocal complete
+                if park_light is not None and done >= total:
+                    complete = True
+                    park_light.clear()
+                self.autoCaptureProgressChanged.emit(done, total)
+
+            # A disabled NS2 switch must also suppress the old count-based L.
+            if not guarded_park:
+                store_progress = self._wrap_capture_progress_with_keep_awake(store_progress)
+            return store_frame, store_progress
+
         def capture_seed_service(*, full: bool = False) -> AutoRngSeedResult:
             search_cancellation.check()
             started = time.perf_counter()
@@ -9557,13 +9636,7 @@ class MainWindow(QMainWindow):
             self._call_on_ui_thread(lambda: self.video_overlay.begin_capture(automatic=True))
             self._capture_cancel.clear()
 
-            def store_frame(frame: object) -> None:
-                self._publish_auto_capture_frame(frame, generation=frame_generation)
-
-            def store_progress(done: int, total: int) -> None:
-                self.autoCaptureProgressChanged.emit(done, total)
-
-            store_progress = self._wrap_capture_progress_with_keep_awake(store_progress)
+            store_frame, store_progress = capture_callbacks("seed")
 
             # 测种前先暂停预览，避免抢摄像头；测完后恢复
             preview_was_running = bool(self._call_on_ui_thread(self._pause_auto_preview_for_capture))
@@ -9571,7 +9644,7 @@ class MainWindow(QMainWindow):
                 time.sleep(0.3)  # 等摄像头释放
 
             try:
-                observation = capture_player_blinks(
+                observation = collect_blinks(
                     tracking_config.capture,
                     should_stop=self._capture_cancel.is_set,
                     frame_callback=store_frame,
@@ -9581,7 +9654,7 @@ class MainWindow(QMainWindow):
                     **options,
                 )
             except ProjectXsIntegrationError as exc:
-                if not self._capture_cancel.is_set():
+                if not guarded_park and not self._capture_cancel.is_set():
                     title, message = _project_xs_capture_error_dialog(exc)
                     self._call_on_ui_thread(
                         lambda title=title, message=message: QMessageBox.warning(
@@ -9590,6 +9663,8 @@ class MainWindow(QMainWindow):
                     )
                 raise
             finally:
+                if park_light is not None:
+                    park_light.clear()
                 self._call_on_ui_thread(lambda: self._restore_auto_preview_after_capture(preview_was_running))
             result = self._recover_player_seed(
                 observation, tracking_config, entry_point="automatic",
@@ -9618,7 +9693,7 @@ class MainWindow(QMainWindow):
             return seed_result
 
         def measure_distance(old: AutoRngSeedResult, fresh: AutoRngSeedResult, planned: int) -> int | None:
-            if not quiet or not getattr(manager, "enabled", False) or old.after_exit_reseed:
+            if not quiet or old.after_exit_reseed:
                 return None
             lo = old.current_advances
             hi = min(1 << 32, lo + min(60_000_000, max(300_000, planned*3 + 120_000)))
@@ -9632,24 +9707,18 @@ class MainWindow(QMainWindow):
             source_config = exit_tracking_config if seed_result.after_exit_reseed else tracking_config
             source_npc = source_config.npc
 
-            def store_frame(frame: object) -> None:
-                self._publish_auto_capture_frame(frame, generation=frame_generation)
-
-            def store_progress(done: int, total: int) -> None:
-                self.autoCaptureProgressChanged.emit(done, total)
-
-            store_progress = self._wrap_capture_progress_with_keep_awake(store_progress)
+            store_frame, store_progress = capture_callbacks("position")
 
             hint = seed_result.expected_advances_hint
             search_min, search_max = reidentify_search_args(source_config, hint)
             checked = seed_result.checked_blinks
             capture_config = reidentify_capture_for(source_config)
             if checked:
-                if not park or seed_result.after_exit_reseed or checked not in (7, 12):
+                if not park or seed_result.after_exit_reseed or checked not in (7, 12, 40):
                     raise ValueError("NS2 唯一位置校正仅适用于玫瑰公园无 NPC 场景")
                 capture_config = replace(capture_config, blink_count=checked)
             capture_started = time.perf_counter()
-            observation = capture_player_blinks(
+            observation = collect_blinks(
                 capture_config,
                 should_stop=self._capture_cancel.is_set,
                 frame_callback=store_frame,
@@ -9710,11 +9779,41 @@ class MainWindow(QMainWindow):
                 )
                 trace.emit("position.unique", lo=search_min, hi=search_max, absolute=absolute,
                            duration_s=round(time.perf_counter()-reidentify_started_at, 5))
+                backend = "unique"
+                if guarded_park and absolute is None and checked >= 12:
+                    rescued = reidentify_resilient(
+                        state, observation.blinks, observation.intervals, search_min=search_min,
+                        search_max=search_max, cancellation=search_cancellation,
+                    )
+                    trace.emit("position.resilient", lo=search_min, hi=search_max,
+                               duration_s=round(time.perf_counter()-reidentify_started_at, 5),
+                               **asdict(rescued))
+                    absolute = rescued.absolute
+                    backend = "resilient"
+                    if absolute is not None:
+                        self.auto_rng_tab.captureLog.emit(
+                            f"容错唯一定位 {absolute:,} 帧，单双眨偏差 "
+                            f"{rescued.double_as_single + rescued.single_as_double}，间隔修正 {rescued.edit}"
+                        )
+                if guarded_park and checked == 40 and absolute is None:
+                    # Cross-check a full fresh state against the original sequence.
+                    # Use raw observation time. Compensation is applied once below.
+                    search_cancellation.check()
+                    try:
+                        raw = recover_seed_from_observation(observation, npc=0)
+                        absolute = seed_distance(state, raw.state, search_min=search_min,
+                                                 search_max=search_max, cancellation=search_cancellation)
+                        backend = "seed_distance"
+                        trace.emit("position.full_state", absolute=absolute, lo=search_min, hi=search_max)
+                    except SearchCancelled:
+                        raise
+                    except Exception as exc:
+                        trace.emit("position.full_failed", error=type(exc).__name__)
                 if absolute is None:
-                    raise ValueError("眨眼序列未能唯一定位，改用完整测种")
+                    raise ValueError("眨眼序列未能唯一定位，未采用估计帧")
                 rng = BDSPXorshift(state)
                 rng.jump(absolute)
-                result = ProjectXsReidentifyResult(SeedState32(*rng.words), observation, absolute, backend="unique")
+                result = ProjectXsReidentifyResult(SeedState32(*rng.words), observation, absolute, backend=backend)
                 search_attempts.clear()
             last_error: Exception | None = None
             for attempt_index, (attempt_min, attempt_max) in enumerate(search_attempts):
@@ -9889,6 +9988,8 @@ class MainWindow(QMainWindow):
                 search_cancellation.check()
                 return work(seed_result)
             finally:
+                if park_light is not None:
+                    park_light.clear()
                 self._call_on_ui_thread(lambda: self._restore_auto_preview_after_capture(preview_was_running))
 
         def reidentify_service(seed_result: AutoRngSeedResult) -> AutoRngSeedResult:
@@ -10534,6 +10635,8 @@ class MainWindow(QMainWindow):
             recovered = self._recover_zoom_mode_with_preview_paused(
                 tracking_config.capture,
                 run_script_text_service,
+                **({"ns2_diagnostic": lambda value: trace.emit("zoom.confirm", observation=value)}
+                   if guarded_park else {}),
             )
             seed_recovery_preparation["recoveries"] += int(bool(recovered))
             return recovered
@@ -10619,6 +10722,10 @@ class MainWindow(QMainWindow):
             current_seed=current_seed_service,
             trace=trace,
             allow_checked=park,
+            journal=(ResumeJournal(resume_path(), task_key(
+                config, search_criteria.profile, self._profile_version.value, target_entries,
+            )) if guarded_park else None),
+            wait_keep_awake=park_light.wait if park_light is not None else None,
             measure_distance=measure_distance,
             capture_full_seed=lambda: capture_seed_service(full=True),
             capture_seed=capture_seed_service,

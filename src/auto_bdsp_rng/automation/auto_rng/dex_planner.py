@@ -280,9 +280,13 @@ class DexPlanner:
         self.begin_target()
         self._correction_reserve = 180
 
-    def begin_target(self) -> None:
+    @property
+    def tail_steps(self) -> int:
+        return self._tail_steps
+
+    def begin_target(self, *, tail_steps: int = 0) -> None:
         """Keep the run's measured rates but never carry the tail quota to a new target."""
-        self._tail_steps = 0
+        self._tail_steps = tail_steps
         self._poor_short = 0
 
     def plan(

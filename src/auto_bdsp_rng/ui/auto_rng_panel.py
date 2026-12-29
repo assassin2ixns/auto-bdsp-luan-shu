@@ -322,7 +322,7 @@ class AutoRngStrategyDialog(QDialog):
             if label is not None:
                 label.setToolTip(tooltip)
         layout.addLayout(self.form)
-        lab = QGroupBox("NS2 实验 2 · 普通定点，NPC 为 0")
+        lab = QGroupBox("NS2 实验 3 · 普通定点，NPC 为 0")
         extra = QFormLayout(lab)
         self.early_mode = QComboBox()
         self.early_mode.addItem("原版 40 眨", "off")
@@ -333,13 +333,20 @@ class AutoRngStrategyDialog(QDialog):
         self.verified_long.setToolTip(
             "玫瑰公园普通脚本超出校正上限时，至多对 2000 万帧尝试唯一校正。\n"
             "NS2 图鉴脚本始终校验唯一位置，勾选后分段上限从 80 万提高到 200 万帧。\n"
-            "短段可只采 7 眨。无法唯一定位时原地完整重测。过场、御三家及噪声模式不启用。"
+            "短段可采 7 眨。NS2 模板校正失败时保留目标，原地补采 12、40 眨。"
         )
         extra.addRow("开局测种", self.early_mode)
         extra.addRow("长距离", self.verified_long)
+        self.park_keep_awake = QCheckBox("每 60 秒按 L 防灰屏（请关闭 L=A）")
+        self.park_keep_awake.setChecked(True)
+        self.park_keep_awake.setToolTip(
+            "仅限 NS2 图鉴模板。在眼睛特写测种、校正及等待时短按 L 100 毫秒。"
+            "撞闪前 20 秒停用。若 L 会触发对话或其他操作，请取消勾选。"
+        )
+        extra.addRow("玫瑰公园", self.park_keep_awake)
         info = QLabel(
             "玫瑰公园可选择 NS2 自适应、双摇杆或双页过帧脚本。\n"
-            "新版模板支持神奥短翻。剩余 5,000 帧内最多过帧三段。\n"
+            "NS2 模板中断后点开始，可核实队首并恢复同一局。\n"
             "首次试跑请开启运行日志并使用单次模式。"
         )
         info.setWordWrap(True)
@@ -411,6 +418,7 @@ class AutoRngStrategyDialog(QDialog):
     @Slot()
     def restore_defaults(self) -> None:
         self.set_lab_values("off", False)
+        self.park_keep_awake.setChecked(True)
         self.set_values(
             DEFAULT_RESEED_THRESHOLD_FRAMES,
             DEFAULT_REIDENTIFY_MAX_ATTEMPTS,
@@ -1347,12 +1355,14 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
     def open_strategy_dialog(self) -> None:
         original_values = self.strategy_dialog.values()
         original_lab = self.strategy_dialog.lab_values()
+        original_light = self.strategy_dialog.park_keep_awake.isChecked()
         result = self.strategy_dialog.exec()
         if result == QDialog.DialogCode.Accepted:
             self._save_strategy_settings()
             return
         self.strategy_dialog.set_values(*original_values)
         self.strategy_dialog.set_lab_values(*original_lab)
+        self.strategy_dialog.park_keep_awake.setChecked(original_light)
 
     def _build_script_group(self) -> QGroupBox:
         group = QGroupBox()
@@ -3693,6 +3703,7 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
             reseed_threshold_frames=self.reseed_threshold_frames.value(),
             early_mode=self.strategy_dialog.early_mode.currentData(),
             verified_long=self.strategy_dialog.verified_long.isChecked(),
+            park_keep_awake=self.strategy_dialog.park_keep_awake.isChecked(),
             reidentify_max_attempts=self.reidentify_max_attempts.value(),
             reidentify_failure_policy=str(self.reidentify_failure_policy.currentData()),
             reidentify_seed_max_attempts=self.reidentify_seed_max_attempts.value(),
@@ -3941,6 +3952,7 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
         mode, checked = self.strategy_dialog.lab_values()
         s.setValue("ns2_early_mode", mode)
         s.setValue("ns2_verified_long", checked)
+        s.setValue("ns2_park_keep_awake", self.strategy_dialog.park_keep_awake.isChecked())
         s.setValue("reseed_threshold_frames", self.reseed_threshold_frames.value())
         s.setValue("reidentify_max_attempts", self.reidentify_max_attempts.value())
         s.setValue("reidentify_failure_policy", self.reidentify_failure_policy.currentData())
@@ -4062,6 +4074,9 @@ class AutoRngPanel(AutomationLifecycle, QWidget):
         self.strategy_dialog.set_lab_values(
             str(s.value("ns2_early_mode", "off")),
             str(s.value("ns2_verified_long", False)).lower() in ("true", "1"),
+        )
+        self.strategy_dialog.park_keep_awake.setChecked(
+            str(s.value("ns2_park_keep_awake", True)).lower() in ("true", "1")
         )
         if s.contains("reseed_threshold_frames"):
             self.reseed_threshold_frames.setValue(

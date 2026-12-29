@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
 from .dex_planner import TAIL_DISTANCE, DexPlanner, blink_reserve, is_dex_script
+from .ns2_resume import Checkpoint, ResumeJournal
 from .ns2_trace import Ns2Trace, Segment, seed_hex, script_id
 
 from auto_bdsp_rng.automation.auto_rng.models import (
@@ -523,6 +524,9 @@ class AutoRngServices:
     cancel_run: Callable[[], None] | None = None
     trace: Ns2Trace | None = None
     allow_checked: bool = False
+    journal: ResumeJournal | None = None
+    resume: Checkpoint | None = None
+    wait_keep_awake: Callable[[float], None] | None = None
     capture_full_seed: Callable[[], AutoRngSeedResult] | None = None
     measure_distance: Callable[[AutoRngSeedResult, AutoRngSeedResult, int], int | None] | None = None
 
@@ -551,6 +555,10 @@ class AutoRngRunner:
         self._dex = DexPlanner()
         self._segment: Segment | None = None
         self._checked = 0
+        self._park = bool(is_dex_script(config.advance_script_path) and self.services.allow_checked)
+        self._restoring: Checkpoint | None = None
+        self._hit_sealed = False
+        self._auto_recaptures = 0
         self.progress_callback = progress_callback
         self.log_callback = log_callback
         self.history_callback = history_callback
@@ -578,6 +586,52 @@ class AutoRngRunner:
         self._last_no_candidate_seed_key: str | None = None
         self._repeated_no_candidate_seed_count: int = 0
         self._advance_counter: ProjectXsAdvanceCounter | ProjectXsTimelineAdvanceCounter = ProjectXsAdvanceCounter()
+
+    def _checkpoint(self, phase: str, *, expected: int = 0, coverage: int = 0, tail_step: int = 0) -> None:
+        journal = self.services.journal
+        if not self._park or journal is None:
+            return
+        target, seed = self._require_target(), self._require_seed()
+        # Count an interrupted tail operation as spent, even before correction.
+        spent = min(3, max(tail_step, self._dex.tail_steps))
+        journal.write(run=self._trace.run_id, phase=phase, seed=seed_hex(seed),
+                      current=seed.current_advances, expected=expected, coverage=coverage,
+                      target=target.raw_target_advances, pid=int(target.state.pid), ec=int(target.state.ec),
+                      sync=self._is_sync_active, desired=target.sync_source == "sync",
+                      delay=self._target_delay(target), tail_steps=spent)
+        self._hit_sealed = phase == "hit"
+        self._trace.emit("resume.saved", phase=phase, current=seed.current_advances,
+                         sync=self._is_sync_active, desired=target.sync_source, target=target.raw_target_advances,
+                         expected=expected, coverage=coverage, tail_steps=spent)
+
+    def _resume_park(self, item: Checkpoint) -> None:
+        journal = self.services.journal
+        if (not self._park or not journal or journal.task != item.task or item.phase != "tracking"
+                or item.target > self.config.max_advances):
+            raise RuntimeError("不能自动恢复此断点。请核实游戏、目标和队首。")
+        # Start a new worker session, restoring only the RNG origin and the
+        # confirmed lead. Never restore a previous monotonic clock, hit or script.
+        self._seed_result = item.origin()
+        self._active_delay = item.delay
+        self._sync_initial = self.config.sync_mode >= 2
+        self._is_sync_active = item.sync
+        self._completed_loops = 1
+        self._cycle_started = True
+        self._history("cycle_start", 1)
+        self._restoring = item
+        self._checked = 12
+        self._requested_advances = item.expected
+        self._history("seed_captured", item.seed, item.current, 0, self.config.max_advances)
+        self._trace.emit("resume.start", previous_run=item.run, target=item.target, sync=item.sync,
+                         current=item.current, desired=item.desired, delay=item.delay)
+        self._set_progress(AutoRngPhase.REIDENTIFY, "正在用新眨眼验证上次进度",
+                           summary="核对同一局和队首，校正前不执行过帧或换位",
+                           loop_index=1, seed_text=item.seed, current_advances=item.current)
+
+    def _park_pause(self, reason: str) -> None:
+        self._trace.emit("resume.paused", reason=reason, sync=self._is_sync_active)
+        self._set_progress(AutoRngPhase.FAILED, reason, summary="已暂停并保留本局，未重新读档",
+                           context=reason + " 请核实队首和眼睛特写，再点开始。", level="WARNING")
 
     def stop(self) -> None:
         self._stop_requested = True
@@ -615,7 +669,11 @@ class AutoRngRunner:
 
     def _run(self, *, max_steps: int) -> AutoRngProgress:
         if self.progress.phase == AutoRngPhase.IDLE:
-            if self.config.start_phase == AutoRngPhase.CAPTURE_SEED:
+            if self._park and self.config.sync_mode and _nature_index(self.config.sync_nature) is None:
+                raise ValueError("请填写同步宝可梦的真实性格，如固执。尚未执行手柄操作。")
+            if self.services.resume is not None:
+                self._resume_park(self.services.resume)
+            elif self.config.start_phase == AutoRngPhase.CAPTURE_SEED:
                 self._freeze_round_delay()
                 self._completed_loops += 1
                 self._cycle_started = True
@@ -645,6 +703,8 @@ class AutoRngRunner:
                 self._later_candidate_count = 0
                 self._seed_result = self._with_measurement_time(self.services.current_seed())
                 self._history("cycle_start", self._completed_loops)
+                if self._park:
+                    self._checked = 12
                 self._set_progress(
                     AutoRngPhase.REIDENTIFY,
                     "开始自动流程，从校正开始", summary="自动定点已开始，正在校正位置",
@@ -715,11 +775,23 @@ class AutoRngRunner:
 
     def _capture_seed(self) -> None:
         try:
-            seed = self._with_measurement_time(self.services.capture_seed())
+            capture = (self.services.capture_full_seed if self._auto_recaptures else None) or self.services.capture_seed
+            seed = self._with_measurement_time(capture())
         except Exception as exc:
             if self._stop_requested:
                 return
             self._trace.emit("seed.failed", reason=type(exc).__name__)
+            if self._park:
+                # Initial recognition has no known seed against which to verify
+                # errors. Retry the live view instead of closing the software.
+                if self._auto_recaptures < min(3, max(1, self.config.reidentify_seed_max_attempts)):
+                    self._auto_recaptures += 1
+                    self._trace.emit("seed.retry_here", attempt=self._auto_recaptures)
+                    self._set_progress(AutoRngPhase.CAPTURE_SEED, "测种未通过，保留本局重新采集",
+                                       summary="原地补采眨眼，不运行读档脚本", level="WARNING")
+                else:
+                    self._park_pause(f"开局眨眼仍未通过验证，未取得 Seed。{exc}")
+                return
             self._seed_capture_failures += 1
             if self._seed_capture_failures >= 5:
                 raise RuntimeError(f"连续 5 次 seed 捕获失败，自动流程停止: {exc}") from exc
@@ -738,6 +810,7 @@ class AutoRngRunner:
             return
         if self.should_stop():
             return
+        self._auto_recaptures = 0
         self._adopt_captured_seed(seed, message="seed 捕获完成")
 
     def _adopt_captured_seed(self, seed: AutoRngSeedResult, *, message: str) -> None:
@@ -864,6 +937,17 @@ class AutoRngRunner:
                 merged.append(state)
                 sync_flags.append(source)
 
+        if self._restoring is not None:
+            item = self._restoring
+            exact = [i for i, (row, source) in enumerate(zip(merged, sync_flags)) if item.matches(row, source)]
+            if len(exact) != 1 or item.target <= min_reachable:
+                self._park_pause("旧目标已过、换位时间不足或 PID、EC、同步分支与断点不符。")
+                return
+            # Keep the intended target first. Do not substitute a nearby shiny.
+            i = exact[0]
+            merged, sync_flags = merged[i:], sync_flags[i:]
+            self._trace.emit("resume.verified", target=item.target, sync=item.sync, desired=item.desired,
+                             current=seed.current_advances, pid=item.pid, ec=item.ec)
         reachable = merged
         reachable_flags = sync_flags
         self._trace.emit("search.result", duration_s=round(time.perf_counter()-started, 4),
@@ -924,7 +1008,9 @@ class AutoRngRunner:
                 used_delay=round_delay,
             )
             state = self._locked_target.state
-            self._dex.begin_target()
+            self._dex.begin_target(tail_steps=self._restoring.tail_steps if self._restoring else 0)
+            self._restoring = None
+            self._checkpoint("tracking")
             self._trace.emit("target.lock", adv=locked_adv, trigger=locked_adv-round_delay-(fixed_flash or 0),
                              sync=selected_source, swap=self._need_sync_switch, delay=round_delay,
                              **{k: getattr(state, k, None) for k in
@@ -978,6 +1064,8 @@ class AutoRngRunner:
                 )
         if self.should_stop():
             return
+        if self._park and self.services.journal:
+            self.services.journal.clear()
         self._missed_target_advance = None
         self._freeze_round_delay()
         self._completed_loops += 1
@@ -999,7 +1087,9 @@ class AutoRngRunner:
         if self.should_stop():
             return
         started = time.perf_counter()
-        self.services.run_script_text(text, path.name)
+        status = self.services.run_script_text(text, path.name)
+        if self._park and not self.should_stop():
+            self._require_completed(status)
         self._trace.emit("seed.script", script=path.name, script_id=script_id(text),
                          duration_s=round(time.perf_counter()-started, 3))
         if self.should_stop():
@@ -1110,6 +1200,13 @@ class AutoRngRunner:
                 feedback, summary=feedback, event_type="segment.measured",
             )))
 
+    @staticmethod
+    def _require_completed(result: object) -> None:
+        status = getattr(result, "status", None)
+        if (getattr(result, "exit_code", None) not in (None, 0)
+                or getattr(status, "value", status) not in (None, "COMPLETED")):
+            raise RuntimeError("手柄脚本被中断或未完成，请确认当前画面和实际队首")
+
     def _run_advance_script(self) -> None:
         path = self.config.advance_script_path
         if path is None:
@@ -1151,6 +1248,12 @@ class AutoRngRunner:
         if self.should_stop():
             return
         trigger = self.progress.trigger_advances
+        if plan is not None:
+            desired = self._require_target().sync_source == "sync"
+            if plan.switch != (desired != self._is_sync_active):
+                raise RuntimeError("队首与换位计划不同步，已阻止过帧")
+            self._checkpoint("switching" if plan.switch else "advancing",
+                             expected=plan.expected, coverage=plan.coverage, tail_step=plan.tail_step)
         self._trace.segment += 1
         self._trace.emit("segment.plan", mode=plan.mode if plan else "stock", script=path.name,
                          script_id=script_id(text), seed=seed_hex(seed), start_adv=seed.current_advances,
@@ -1176,7 +1279,9 @@ class AutoRngRunner:
         clock = self.services.monotonic if plan else time.monotonic
         started = clock()
         try:
-            self.services.run_script_text(text, path.name)
+            result = self.services.run_script_text(text, path.name)
+            if plan is not None and not self.should_stop():
+                self._require_completed(result)
         except Exception as exc:
             self._trace.emit("segment.error", error=type(exc).__name__, script_s=clock()-started)
             self._set_progress(
@@ -1191,10 +1296,14 @@ class AutoRngRunner:
         self._trace.emit("segment.end", script_s=round(ended-started, 3), stopped=self.should_stop())
         if self.should_stop():
             return
-        # 执行后翻转内部同步状态
         if self._need_sync_switch:
-            self._is_sync_active = not self._is_sync_active
+            old = self._is_sync_active
+            self._is_sync_active = (self._require_target().sync_source == "sync" if plan else not old)
             self._need_sync_switch = False
+            self._trace.emit("lead.committed", previous=old, sync=self._is_sync_active,
+                             evidence="script_completed", target=self._require_target().raw_target_advances)
+        if plan is not None:
+            self._checkpoint("tracking", expected=plan.expected, coverage=plan.coverage, tail_step=plan.tail_step)
         decision = decide_after_advance_script(
             self._requested_advances,
             reseed_threshold_frames=self.config.reseed_threshold_frames,
@@ -1234,6 +1343,10 @@ class AutoRngRunner:
         if self._checked:
             max_attempts = 1
             coverage = self._segment.plan.coverage if self._segment and self._segment.plan else 0
+            if self._restoring:
+                coverage = max(self._restoring.coverage, self._restoring.target - prev_advances + 5000)
+            elif self._park and not self._segment:
+                coverage = self.config.max_advances
             seed_with_hint = replace(seed_with_hint, checked_blinks=self._checked, checked_coverage=coverage)
         try:
             corrected = self._with_measurement_time(
@@ -1253,7 +1366,10 @@ class AutoRngRunner:
             if self._checked:
                 self._trace.emit("position.fallback", reason="no_unique_match" if isinstance(exc, ValueError)
                                  else "capture_failed", error=type(exc).__name__)
-                self._recover_seed_after_reidentify_failure(exc, max_attempts)
+                if self._park and self.services.journal is not None:
+                    self._recover_position_here(seed_with_hint, next_phase, exc)
+                else:
+                    self._recover_seed_after_reidentify_failure(exc, max_attempts)
                 return
             if (
                 not is_exit_reidentify
@@ -1271,8 +1387,46 @@ class AutoRngRunner:
             return
         if self.should_stop():
             return
+        self._accept_position(next_phase, prev_advances)
+
+    def _recover_position_here(self, seed, next_phase, error) -> None:
+        # Never leave Zoom, reset the console, discard a live target, or
+        # assume a swap just because a blink observation was rejected.
+        attempts = [12] * min(2, max(1, self.config.reidentify_max_attempts - 1))
+        attempts += [40] * min(3, max(1, self.config.reidentify_seed_max_attempts))
+        for n, count in enumerate(attempts, 1):
+            if self.should_stop():
+                return
+            self._trace.emit("position.retry_here", attempt=n, checked=count, reason=str(error)[:180],
+                             origin=seed_hex(seed), sync=self._is_sync_active)
+            self._set_progress(AutoRngPhase.REIDENTIFY, f"第 {n} 次原地补救，重新采集 {count} 眨",
+                               summary=f"保留本局和队首，原地补采 {count} 眨", level="WARNING")
+            if self.should_stop():
+                return
+            try:
+                result = self._with_measurement_time(self.services.reidentify(
+                    replace(seed, checked_blinks=count)))
+                if self.should_stop():
+                    return
+                if result.seed != seed.seed or result.current_advances <= seed.current_advances:
+                    raise ValueError("本次补采与原始 Seed 不符或未前进")
+            except Exception as exc:
+                error = exc
+                continue
+            self._checked = count
+            self._seed_result = result
+            self._trace.emit("position.recovered", attempt=n, checked=count,
+                             adv=result.current_advances, sync=self._is_sync_active)
+            self._accept_position(next_phase, seed.current_advances)
+            return
+        if not self.should_stop():
+            self._park_pause(f"原地补采后仍无法确认位置。{error}")
+
+    def _accept_position(self, next_phase, prev_advances):
         self._reset_advance_counter(self._seed_result)
         self._finish_segment(self._seed_result, method=f"checked{self._checked}" if self._checked else "regular")
+        if self._locked_target is not None:
+            self._checkpoint("tracking")
         new_advances = self._seed_result.current_advances
         actual_advance = new_advances - prev_advances
         self._set_progress(
@@ -1488,7 +1642,13 @@ class AutoRngRunner:
         def on_frame(live_current: int) -> None:
             nonlocal last_notice_advances
             live_remaining = max(0, trigger - live_current)
+            if self.services.wait_keep_awake is not None and not self.should_stop():
+                self.services.wait_keep_awake(live_remaining * counter.frame_seconds / max(1, seed.npc + 1))
             self._seed_result = replace(seed, current_advances=live_current, measured_at=self.services.monotonic())
+            # Move fsync off the critical trigger tick. An interruption this
+            # close to the battle must be checked by the player in any case.
+            if self._park and not self._hit_sealed and 0 < live_remaining <= 5:
+                self._checkpoint("hit")
             notice = ""
             if live_remaining > 0 and live_current - last_notice_advances >= notice_interval:
                 last_notice_advances = live_current
@@ -1511,14 +1671,18 @@ class AutoRngRunner:
         def on_target(live_current: int) -> None:
             target_current.append(live_current)
 
-        counter.run_until(
-            trigger,
-            monotonic=self.services.monotonic,
-            sleep=self.services.sleep,
-            should_stop=self.should_stop,
-            on_frame=on_frame,
-            on_target=on_target,
-        )
+        try:
+            counter.run_until(
+                trigger,
+                monotonic=self.services.monotonic,
+                sleep=self.services.sleep,
+                should_stop=self.should_stop,
+                on_frame=on_frame,
+                on_target=on_target,
+            )
+        finally:
+            if self.services.wait_keep_awake is not None:
+                self.services.wait_keep_awake(0.0)
         if self._stop_requested:
             return
 
@@ -1668,10 +1832,22 @@ class AutoRngRunner:
         if decision.kind != AutoRngDecisionKind.RUN_HIT_SCRIPT:
             self._set_progress_from_decision(decision, last_script_path=path)
             return
+        if self._park and (self._need_sync_switch or (target.sync_source == "sync") != self._is_sync_active):
+            self._park_pause("实际队首记录与目标分支不符，已阻止撞闪。")
+            return
         text = self._prepare_teleport_slot(path.read_text(encoding="utf-8"))
+        # Seal before dispatch: an interrupted hit can already be a shiny battle.
+        if not self._hit_sealed:
+            self._checkpoint("hit")
+        if self.should_stop():
+            return
         t_before_service = self.services.monotonic()
         elapsed_from_ref_to_service = max(0.0, t_before_service - ref_time)
         diag_frames_to_service = int(elapsed_from_ref_to_service / 1.018) * (seed.npc + 1)
+        if self._park and seed.current_advances + diag_frames_to_service > decision.current_advances:
+            self._checkpoint("tracking")
+            self._park_pause("准备撞闪时已跨帧，未发送按键。")
+            return
         # 记录提交撞闪脚本时的时序诊断
         self._attempt_index += 1
         attempt_label = self._attempt_label()

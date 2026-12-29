@@ -374,6 +374,7 @@ class BrokerFrameCapture:
         self._released = False
         self._wait_for_new_frame = bool(wait_for_new_frame)
         self._last_sequence = 0
+        self.latest_frame_at = 0.0
 
     @staticmethod
     def _frame_from_result(result: Any) -> Any:
@@ -436,6 +437,10 @@ class BrokerFrameCapture:
             # commit the sequence after the private frame is ready to return.
             copier = getattr(frame, "copy", None)
             private_frame = copier() if callable(copier) else frame
+            # read_latest() can return the same packet several times. Carry
+            # its original monotonic timestamp to freshness-sensitive users.
+            timestamp_ns = getattr(result, "timestamp_ns", None)
+            self.latest_frame_at = timestamp_ns / 1e9 if isinstance(timestamp_ns, int) else 0.0
             if sequence is not None:
                 self._last_sequence = int(sequence)
         except Exception as exc:
@@ -463,6 +468,10 @@ class PreviewFrameCapture:
         self.config = config
         self._video = _open_capture_source(config)
         self._released = False
+
+    @property
+    def latest_frame_at(self) -> float:
+        return getattr(self._video, "latest_frame_at", 0.0)
 
     @property
     def keep_open_for_preview(self) -> bool:

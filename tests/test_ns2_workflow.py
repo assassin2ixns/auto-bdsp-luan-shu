@@ -260,3 +260,65 @@ def test_checked_inconsistent_or_stationary_result_forces_reseed(bad):
     assert progress.phase == AutoRngPhase.SEARCH_TARGET and len(inputs) == 1
     assert any(e["event"] == "position.fallback" for e in events)
     assert not runner._locked_target
+
+
+def test_park_light_reaches_native_request_only_with_live_previews(window, tmp_path, monkeypatch):
+    """Exercise UI preview matching rather than assuming the highlighted capture is raw."""
+    import cv2
+    import numpy as np
+    from auto_bdsp_rng.automation.auto_rng import park_light as light
+    from auto_bdsp_rng.ui import main_window as ui
+
+    clock = [100.]
+    original = light.ParkLight
+    monkeypatch.setattr(light, "ParkLight", lambda **kw: original(clock=lambda: clock[0], **kw))
+    config = make_runner(10_000)[0].config
+    target = np.random.default_rng(45).integers(0, 250, (13, 13), dtype=np.uint8)
+    (tmp_path / "eye.png").write_bytes(cv2.imencode(".png", target)[1].tobytes())
+    frame = np.zeros((80, 120, 3), dtype=np.uint8)
+    frame[4:17, 9:22] = target[:, :, None]
+    packet = SimpleNamespace(frame=frame, sequence=1, timestamp_ns=0)
+    client = SimpleNamespace(read_latest=lambda: packet)
+    monkeypatch.setattr(window, "_new_broker_client", lambda: client)
+    monkeypatch.setattr(window, "_video_source_connected", True)
+    monkeypatch.setattr(window, "_active_auto_rng_run_id", "test")
+    monkeypatch.setattr(window, "_restore_auto_preview_after_capture", lambda was_running: None)
+    monkeypatch.setattr(window, "_recover_player_seed", lambda *args, **kwargs: SimpleNamespace(state=STATE))
+    presses = []
+    def send(*args, phase, allowed, **kwargs):
+        assert allowed()
+        presses.append(phase)
+        return True
+    monkeypatch.setattr(window.easycon_tab, "request_capture_keep_awake", send)
+    def render(cfg):
+        packet.timestamp_ns = round((clock[0] - .005) * 1e9)
+        packet.sequence += 1
+        source = window._synchronize_preview_source(cfg)
+        payload = window._read_render_preview_frame((window._preview_generation, source, cfg, None, None))
+        assert payload[4].match_score >= .99
+        window._consume_preview_result((True, payload))
+    used = []
+    def capture(cfg, *, frame_callback, progress_callback, **kwargs):
+        used.append(cfg)
+        progress_callback(10, 40)
+        for dt in (0, 59.75, .10, .16):
+            clock[0] += dt
+            frame_callback(frame)
+            render(cfg)
+        progress_callback(40, 40)
+    monkeypatch.setattr(ui, "capture_player_blinks", capture)
+    try:
+        disabled = window._build_auto_rng_services(replace(config, park_keep_awake=False))
+        assert disabled.wait_keep_awake is None
+        disabled.capture_seed()
+        assert not presses
+        services = window._build_auto_rng_services(config)
+        services.capture_seed()
+        assert presses == ["seed"]
+        for dt in (0, 59.75, .10, .16, 60):
+            clock[0] += dt
+            services.wait_keep_awake(19 if dt == 60 else 90)
+            render(used[-1])
+        assert presses == ["seed", "wait"]
+    finally:
+        window._close_preview_capture_on_worker()

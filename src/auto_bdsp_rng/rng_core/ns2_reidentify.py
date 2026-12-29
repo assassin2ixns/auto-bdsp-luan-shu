@@ -1,4 +1,4 @@
-"""Bounded, exact BDSP player tracking after a long Pokédex advance.
+"""Bounded BDSP player tracking after a long Pokédex advance.
 
 For NPC=0 only. The normal Project_Xs adapter intentionally still has its
 original first-hit semantics. These searches never accept an ambiguous blink
@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from operator import index
+
+import numpy as np
 
 from .cancellation import SearchCancellation
 from .generators import BDSPXorshift
@@ -146,3 +149,162 @@ def seed_distance(
     if cancellation is not None:
         cancellation.check()
     return None
+
+
+# Only used for known-seed, NPC-free recovery after the exact scan failed.
+# The first interval is a timestamp sentinel, not part of the observation.
+_RESCUE_BLOCK = 1 << 21
+_RESCUE_STRIDE = 4096
+
+
+@dataclass(frozen=True)
+class BlinkEvidence:
+    """Only absolute may be used for control. Counts of candidates saturate at two."""
+
+    absolute: int | None
+    reason: str
+    observed: int
+    span: int = 0
+    candidates: int = 0
+    edit: str = "none"
+    edit_at: int | None = None
+    double_as_single: int = 0
+    single_as_double: int = 0
+    type_limit: int = 0
+    matched_types: int = 0
+
+
+def _shapes(gaps: tuple[int, ...]) -> dict[tuple[int, ...], tuple[str, int | None]]:
+    """Enumerate one interior timing error, keeping two real blinks at either end.
+
+    Keys are the game's consecutive gaps. edit_at is the zero-based index
+    of the affected blink in the longer trace, or of the later observation
+    for an isolated gap error. No trimming, time scaling, or free end shifts.
+    """
+    shapes = {gaps: ("none", None)}
+    for i in range(1, len(gaps) - 1):
+        head, gap, tail = gaps[:i], gaps[i], gaps[i + 1:]
+        for first in range(1, gap):
+            shapes[head + (first, gap - first) + tail] = ("missed", i + 1)
+        for delta in (-1, 1):
+            if gap + delta > 0:
+                shapes[head + (gap + delta,) + tail] = ("gap", i + 1)
+        if len(tail) >= 2:
+            shapes[head + (gap + tail[0],) + tail[1:]] = ("extra", i + 1)
+            for delta in (-1, 1):
+                if gap + delta > 0 and tail[0] - delta > 0:
+                    shapes[head + (gap + delta, tail[0] - delta) + tail[1:]] = ("jitter", i + 1)
+    return shapes
+
+
+def _draw_blinks(state: SeedState32, offset: int, length: int, cancellation: SearchCancellation | None):
+    """Generate one bounded block, not an array sized to the user's search range.
+
+    Each lane starts a known number of advances after the previous lane.
+    Unsigned 32-bit arithmetic implements BDSPXorshift.next in parallel.
+    """
+    rng = BDSPXorshift(state)
+    rng.jump(offset)
+    stride = min(length, _RESCUE_STRIDE)
+    lanes = (length + stride - 1) // stride
+    seeds = np.empty((lanes, 4), dtype=np.uint32)
+    for lane in range(lanes):
+        if cancellation is not None and lane % 64 == 0:
+            cancellation.check()
+        seeds[lane] = rng.words
+        rng.jump(stride)
+    a, b, c, d = seeds.T.copy()
+    values = np.empty((stride, lanes), dtype=np.uint8)
+    for step in range(stride):
+        if cancellation is not None and step % 256 == 0:
+            cancellation.check()
+        t = a ^ (a << 11)
+        a, b, c, d = b, c, d, t ^ (t >> 8) ^ d ^ (d >> 19)
+        values[step] = d & 15
+    raw = values.T.ravel()[:length]
+    where = np.flatnonzero(raw <= 1)
+    return where, raw[where]
+
+
+def reidentify_resilient(
+    state: SeedState32,
+    blinks: Sequence[int],
+    intervals: Sequence[int],
+    *,
+    search_min: int,
+    search_max: int,
+    cancellation: SearchCancellation | None = None,
+) -> BlinkEvidence:
+    """Recover a known origin only when one timing pattern survives the full window.
+
+    A 7-blink probe is never sufficient here. The first and last gap must be
+    exact. Look for one omitted/extra interior blink OR a one-tick error.
+    Even a competing trace with dissimilar types vetoes a rescue. Allow a
+    limited number of missed second closures, but at most one false double.
+    The result is the same zero-based last blink as reidentify_unique;
+    callers still compensate for elapsed time after the observation.
+    """
+    if cancellation is not None:
+        cancellation.check()
+    count = len(blinks)
+    invalid = BlinkEvidence(None, "invalid", count)
+    if not _valid_window(state, search_min, search_max) or len(intervals) != count:
+        return invalid
+    if not LONG_BLINK_COUNT <= count <= 64:
+        return replace(invalid, reason="blink_count")
+    try:
+        kinds = tuple(map(index, blinks))
+        gaps = tuple(map(index, intervals[1:]))
+    except TypeError:
+        return invalid
+    span = sum(gaps)
+    if min(gaps) < 1 or span > 1024 or any(k not in (0, 1) for k in kinds):
+        return invalid
+    if span < 3 * (count - 1) or len(set(gaps)) < 3:
+        return replace(invalid, reason="weak_timing", span=span)
+    shapes = _shapes(gaps)
+    winner = None
+    for lo in range(search_min, search_max, _RESCUE_BLOCK):
+        hi = min(lo + _RESCUE_BLOCK, search_max)
+        # Repeat the prefix only; each possible *end* belongs to one block.
+        start = max(0, lo - span - 1)
+        times, types = _draw_blinks(state, start, hi - start, cancellation)
+        for n in (count, count - 1, count + 1):
+            size = len(times) - n + 1
+            if size <= 0:
+                continue
+            ends = times[n - 1:]
+            # Fast rejection before constructing the complete gap tuples.
+            plausible = (
+                (ends >= lo - start)
+                & (times[1:size + 1] - times[:size] == gaps[0])
+                & (ends - times[n - 2:-1] == gaps[-1])
+                & (np.abs(ends - times[:size] - span) <= int(n == count))
+            )
+            for j in np.flatnonzero(plausible):
+                if cancellation is not None:
+                    cancellation.check()
+                shape = tuple(np.diff(times[j:j + n]).tolist())
+                if shape not in shapes:
+                    continue
+                if winner is not None:
+                    return BlinkEvidence(None, "ambiguous", count, span, candidates=2)
+                edit, at = shapes[shape]
+                observed = list(kinds)
+                predicted = types[j:j + n].tolist()
+                if edit == "missed":
+                    predicted.pop(at)
+                elif edit == "extra":
+                    observed.pop(at)
+                missed = sum(x == 1 and y == 0 for x, y in zip(predicted, observed, strict=True))
+                false = sum(x == 0 and y == 1 for x, y in zip(predicted, observed, strict=True))
+                limit = count // (4 if edit == "none" else 6)
+                accepted = missed + false <= limit and false <= 1
+                winner = BlinkEvidence(
+                    start + int(ends[j]) if accepted else None,
+                    "unique" if accepted else "type_conflict", count, span, 1, edit, at,
+                    missed, false, limit, len(observed) - missed - false,
+                )
+    if cancellation is not None:
+        cancellation.check()
+    return winner or BlinkEvidence(None, "no_match", count, span)

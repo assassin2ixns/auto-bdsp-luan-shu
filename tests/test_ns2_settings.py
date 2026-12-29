@@ -108,3 +108,28 @@ def test_ns2_unknown_mode_does_not_enable_early_capture(app, tmp_path, value, en
     saved.setValue("ns2_verified_long", value)
     panel = AutoRngPanel(script_dir=tmp_path, settings=saved)
     verify(panel, ("off", enabled))
+
+
+def test_park_keep_awake_disabled_and_cancelled_stays_off(app, tmp_path):
+    saved = settings(tmp_path)
+    panel = AutoRngPanel(script_dir=tmp_path, settings=saved)
+    assert panel.build_config().park_keep_awake
+    dialog = panel.strategy_dialog
+
+    def disable():
+        dialog.park_keep_awake.setChecked(False)
+        dialog.ok_button.click()
+
+    QTimer.singleShot(0, disable)
+    panel.strategy_settings_button.click()
+    assert not panel.build_config().park_keep_awake
+
+    def restore_and_cancel():
+        dialog.restore_defaults_button.click()
+        dialog.cancel_button.click()
+
+    QTimer.singleShot(0, restore_and_cancel)
+    panel.strategy_settings_button.click()
+    assert not panel.build_config().park_keep_awake
+    restored = AutoRngPanel(script_dir=tmp_path, settings=settings(tmp_path))
+    assert not restored.build_config().park_keep_awake

@@ -98,6 +98,7 @@ class AutoRngConfig:
     debug_output: bool = False
     early_mode: str = "off"
     verified_long: bool = False
+    park_keep_awake: bool = True
 
 
 @dataclass(frozen=True)

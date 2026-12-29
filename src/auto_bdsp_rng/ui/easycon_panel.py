@@ -3883,9 +3883,14 @@ class EasyConPanel(QWidget):
             return
         self._run_inline_cli_script(task_name or f"test_{button.lower()}", f"{button} {duration}\n")
 
-    def request_capture_keep_awake(self, done: int, total: int, *, duration_ms: int = 100) -> bool:
+    def request_capture_keep_awake(
+        self, done: int, total: int, *, duration_ms: int = 100,
+        phase: str = "", allowed: Callable[[], bool] | None = None,
+    ) -> bool:
         duration = max(20, min(5000, int(duration_ms)))
-        log_label = f"捕捉亮屏保活 {done}/{total}"
+        log_label = f"NS2 防灰屏 {phase}" if phase else f"捕捉亮屏保活 {done}/{total}"
+        if allowed is not None and (not self._is_native_mode() or not allowed()):
+            return False
         if self._capture_keep_awake_shutting_down:
             return False
         if not self._is_native_mode() and not self._is_bridge_mode():
@@ -3907,7 +3912,13 @@ class EasyConPanel(QWidget):
             executor = self._ensure_capture_keep_awake_executor()
             self._capture_keep_awake_task_id += 1
             task_id = self._capture_keep_awake_task_id
-            if self._is_native_mode():
+            if allowed is not None:
+                def guarded_press() -> None:
+                    if self._capture_keep_awake_shutting_down or self._native_run_reserved or not allowed():
+                        raise RuntimeError("画面或任务状态已变化，已取消本次防灰屏按键")
+                    backend.press(CAPTURE_KEEP_AWAKE_BUTTON, duration)
+                future = executor.submit(guarded_press)
+            elif self._is_native_mode():
                 future = executor.submit(backend.press, CAPTURE_KEEP_AWAKE_BUTTON, duration)  # type: ignore[attr-defined]
             else:
                 future = executor.submit(
